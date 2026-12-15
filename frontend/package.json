@@ -1,0 +1,27 @@
+{
+  "name": "paysplit-frontend",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "PaySplit web client (React + Vite). See docs/Tool-Choices.md.",
+  "scripts": {
+    "dev": "vite",
+    "dev:laptop-preview": "vite --config vite.laptop-preview.config.js",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "chart.js": "^4.6.3",
+    "lucide-react": "^1.89.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-router-dom": "7.18.7"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.1",
+    "autoprefixer": "^10.4.20",
+    "postcss": "^8.4.47",
+    "tailwindcss": "^3.4.14",
+    "vite": "6.4.6"
+  }
+}

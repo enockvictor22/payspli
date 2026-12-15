@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#090d12" />
+  <title>PaySplit · 14-inch live preview</title>
+  <style>
+    *{box-sizing:border-box}html,body{width:100%;height:100%;margin:0;overflow:hidden}body{font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color:#eaf0f5;background:radial-gradient(ellipse at 50% 54%,#1a2936 0,#0d141b 54%,#080b0f 100%)}
+    .toolbar{height:64px;position:relative;z-index:3;display:flex;align-items:center;justify-content:space-between;padding:0 clamp(18px,4vw,56px);border-bottom:1px solid rgba(255,255,255,.07);background:rgba(6,10,14,.38);backdrop-filter:blur(12px)}
+    .brand{display:flex;align-items:center;gap:10px;color:#f4f7f9;font-size:14px;font-weight:650;letter-spacing:.01em}.brand-mark{width:25px;height:25px;display:block;object-fit:contain;flex:none}.divider{height:20px;width:1px;margin:0 3px 0 7px;background:rgba(255,255,255,.17)}.mode{color:#aebbc5;font-size:12px;font-weight:450}.resolution{color:#8e9ca7;font-size:11px;letter-spacing:.07em}
+    .stage{height:calc(100% - 64px);display:grid;place-items:center;padding:22px 24px 28px}.slot{position:relative;flex:none}.device{position:absolute;left:0;top:0;width:1540px;height:1004px;transform-origin:top left;filter:drop-shadow(0 38px 54px rgba(0,0,0,.48))}
+    .display{position:absolute;z-index:2;left:30px;top:0;width:1480px;height:940px;padding:20px;border:1px solid #47515a;border-radius:35px;background:linear-gradient(145deg,#353b40 0%,#101316 12%,#07090b 50%,#24292d 100%);box-shadow:inset 0 1px 0 rgba(255,255,255,.17),inset 0 0 0 1px rgba(0,0,0,.85)}
+    iframe{display:block;width:1440px;height:900px;border:0;border-radius:16px;background:#07090c;overflow:hidden}.camera{position:absolute;z-index:3;left:50%;top:7px;width:6px;height:6px;transform:translateX(-50%);border-radius:50%;background:radial-gradient(circle at 35% 35%,#344c61 0 17%,#080b0e 58%);box-shadow:0 0 0 2px #101316}
+    .hinge{position:absolute;z-index:1;left:152px;top:925px;width:1236px;height:13px;border-radius:0 0 10px 10px;background:linear-gradient(180deg,#565d62,#20262b 55%,#101417);box-shadow:0 2px 5px rgba(0,0,0,.4)}.base{position:absolute;z-index:3;left:0;top:932px;width:1540px;height:54px;border:1px solid #747b80;border-top-color:#9ca1a4;border-radius:3px 3px 23px 23px;background:linear-gradient(180deg,#969b9e 0%,#5f666b 7%,#343a3f 30%,#20262a 73%,#111619 100%);box-shadow:inset 0 1px 0 rgba(255,255,255,.38),0 9px 14px rgba(0,0,0,.42)}.base:before{content:"";position:absolute;left:50%;top:0;width:270px;height:8px;transform:translateX(-50%);border-radius:0 0 9px 9px;background:linear-gradient(180deg,#1a1e21,#6b7175 75%,#858a8d)}.trackpad{position:absolute;left:50%;top:8px;width:330px;height:34px;transform:translateX(-50%);border:1px solid rgba(10,13,16,.4);border-top-color:rgba(20,24,27,.15);border-radius:0 0 10px 10px;background:linear-gradient(180deg,rgba(24,28,31,.11),rgba(18,22,25,.02))}.lip{position:absolute;z-index:4;left:22px;top:982px;width:1496px;height:11px;border-radius:2px 2px 12px 12px;background:linear-gradient(180deg,#5c6266,#252b2f 58%,#111619);box-shadow:0 14px 18px rgba(0,0,0,.38)}
+    @media(max-width:600px){.toolbar{height:56px;padding:0 14px}.brand{gap:7px;font-size:12px}.brand-mark{width:22px;height:22px}.mode{font-size:10px}.divider{margin-left:2px}.resolution{font-size:9px;letter-spacing:0}.stage{height:calc(100% - 56px);padding:14px 8px 20px}}
+  </style>
+</head>
+<body>
+  <header class="toolbar"><div class="brand"><img class="brand-mark" src="/paysplit-mark.png" alt="" /><span>PaySplit</span><span class="divider"></span><span class="mode">14-inch laptop live preview</span></div><span class="resolution">1440 × 900 · 16:10</span></header>
+  <main class="stage"><div class="slot" id="slot"><div class="device" id="device"><div class="display"><span class="camera"></span><iframe title="PaySplit on a 14-inch laptop" src="/dashboard?preview=welcome&amp;setup-dashboard=1&amp;app-frame=1" width="1440" height="900"></iframe></div><div class="hinge"></div><div class="base"><div class="trackpad"></div></div><div class="lip"></div></div></div></main>
+  <script>
+    (()=>{const slot=document.getElementById('slot'),device=document.getElementById('device'),stage=document.querySelector('.stage');function fit(){const scale=Math.min(1,(window.innerWidth-48)/1540,(stage.clientHeight-50)/1004);device.style.transform=`scale(${scale})`;slot.style.width=`${1540*scale}px`;slot.style.height=`${1004*scale}px`}window.addEventListener('resize',fit);fit()})();
+  </script>
+</body>
+</html>
