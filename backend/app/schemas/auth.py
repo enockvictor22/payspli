@@ -2,6 +2,7 @@
 
 import uuid
 from datetime import datetime
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
@@ -69,6 +70,17 @@ class MeUpdate(BaseModel):
     @classmethod
     def _upper_country(cls, value):
         return value.upper() if isinstance(value, str) else value
+
+    @field_validator("timezone")
+    @classmethod
+    def _valid_timezone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
+            raise ValueError("Invalid IANA timezone.") from exc
+        return value
 
 
 class SessionPublic(BaseModel):

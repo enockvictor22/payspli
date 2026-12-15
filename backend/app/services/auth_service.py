@@ -20,8 +20,10 @@ from app.security.tokens import (
     create_access_token,
     create_signed_token,
     hash_refresh_token,
+    matches_token_context,
     new_refresh_token,
     verify_signed_token,
+    verify_signed_token_with_context,
 )
 from app.services.audit import audit
 
@@ -191,16 +193,26 @@ def request_password_reset(db: Session, email: str) -> str | None:
     user = get_user_by_email(db, email)
     if user is None or user.email_verified_at is None:
         return None
-    return create_signed_token(user.id, PASSWORD_RESET_PURPOSE, PASSWORD_RESET_TTL_MINUTES)
+    # Bind the token to the current password hash so it becomes invalid on use.
+    return create_signed_token(
+        user.id,
+        PASSWORD_RESET_PURPOSE,
+        PASSWORD_RESET_TTL_MINUTES,
+        context=user.password_hash,
+    )
 
 
 def reset_password(db: Session, token: str, new_password: str) -> User:
     try:
-        user_id = verify_signed_token(token, PASSWORD_RESET_PURPOSE)
+        user_id, token_context = verify_signed_token_with_context(
+            token, PASSWORD_RESET_PURPOSE
+        )
     except ValueError:
         raise ApiError(400, "VALIDATION_ERROR", "Invalid or expired reset token.")
     user = db.get(User, user_id)
     if user is None or user.email_verified_at is None:
+        raise ApiError(400, "VALIDATION_ERROR", "Invalid or expired reset token.")
+    if not matches_token_context(token_context, user.password_hash):
         raise ApiError(400, "VALIDATION_ERROR", "Invalid or expired reset token.")
     user.password_hash = hash_password(new_password)
     audit(

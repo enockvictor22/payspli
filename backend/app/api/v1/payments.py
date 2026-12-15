@@ -4,8 +4,8 @@ from datetime import datetime, timezone
 import uuid
 from typing import Literal
 
-from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field, field_validator
+from fastapi import APIRouter, Depends, Request
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -17,6 +17,7 @@ from app.integrations.payments.factory import get_payment_provider
 from app.integrations.payments.hepaid import HePaidAPIError, HePaidPaymentProvider
 from app.models import HePaidVirtualAccount, IncomeSource, User
 from app.security.dependencies import get_current_user
+from app.security.rate_limit import limiter
 from app.services.audit import audit
 
 router = APIRouter(tags=["hepaid"])
@@ -88,7 +89,9 @@ def list_hepaid_banks(_user: User = Depends(get_current_user)):
 
 
 @router.post("/payments/hepaid/resolve-account")
+@limiter.limit("20/minute")
 def resolve_hepaid_account(
+    request: Request,
     payload: ResolveAccountRequest,
     _user: User = Depends(get_current_user),
 ):
@@ -124,7 +127,9 @@ def get_hepaid_account(
 
 
 @router.post("/income-sources/hepaid/virtual-account", response_model=VirtualAccountResponse)
+@limiter.limit("5/minute")
 def create_hepaid_account(
+    request: Request,
     payload: VirtualAccountRequest,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),

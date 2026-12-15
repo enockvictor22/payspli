@@ -1,6 +1,7 @@
 """Application settings, loaded from environment / `.env` (see `.env.example`)."""
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -22,6 +23,7 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 7
+    cookie_samesite: Literal["lax", "strict", "none"] = "lax"
 
     # Comma-separated allowed CORS origins (narrow in production).
     cors_origins: str = "http://localhost:5173"
@@ -58,6 +60,27 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    def validate_production_secrets(self) -> None:
+        """Fail fast when production boots with placeholder or weak secrets."""
+        if self.environment.strip().lower() != "production":
+            return
+        if (
+            not self.jwt_secret_key
+            or self.jwt_secret_key.startswith("change-me")
+            or len(self.jwt_secret_key) < 32
+        ):
+            raise RuntimeError(
+                "JWT_SECRET_KEY must be set to a random secret of at least 32 characters in production."
+            )
+        if (
+            not self.payout_encryption_key
+            or self.payout_encryption_key.startswith("change-me")
+            or len(self.payout_encryption_key) < 32
+        ):
+            raise RuntimeError(
+                "PAYOUT_ENCRYPTION_KEY must be set to a random secret of at least 32 characters in production."
+            )
 
 
 @lru_cache

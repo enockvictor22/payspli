@@ -21,7 +21,9 @@ settings = get_settings()
 
 @asynccontextmanager
 async def lifespan(app_: FastAPI):
-    if settings.enable_scheduler:
+    current_settings = get_settings()
+    current_settings.validate_production_secrets()
+    if current_settings.enable_scheduler:
         from app.scheduler.runner import shutdown_scheduler, start_scheduler
 
         start_scheduler()

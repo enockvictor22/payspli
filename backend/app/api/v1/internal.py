@@ -2,20 +2,23 @@
 
 import hmac
 
-from fastapi import APIRouter, Depends, Header
+from fastapi import APIRouter, Depends, Header, Request
 from sqlalchemy.orm import Session
 
 from app.api.errors import ApiError
 from app.config import get_settings
 from app.database import get_db
 from app.integrations.payments.factory import get_payment_provider
+from app.security.rate_limit import limiter
 from app.services import reconciliation_service, scheduler_service
 
 router = APIRouter(prefix="/internal", tags=["internal"])
 
 
 @router.post("/scheduler/tick")
+@limiter.limit("30/minute")
 def scheduler_tick(
+    request: Request,
     x_scheduler_secret: str = Header(default=""),
     db: Session = Depends(get_db),
 ):

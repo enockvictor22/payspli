@@ -3,11 +3,38 @@
 const BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
 
 let accessToken = null;
+let refreshPromise = null;
 export function setAccessToken(token) {
   accessToken = token;
 }
 export function getAccessToken() {
   return accessToken;
+}
+
+async function refreshAccessToken() {
+  if (!refreshPromise) {
+    refreshPromise = (async () => {
+      try {
+        const refreshed = await fetch(`${BASE}/api/v1/auth/refresh`, {
+          method: "POST",
+          credentials: "include",
+        });
+        if (!refreshed.ok) {
+          setAccessToken(null);
+          return false;
+        }
+        const data = await parseBody(refreshed);
+        if (data && data.access_token) {
+          setAccessToken(data.access_token);
+          return true;
+        }
+        return false;
+      } finally {
+        refreshPromise = null;
+      }
+    })();
+  }
+  return refreshPromise;
 }
 
 async function parseBody(response) {
@@ -31,11 +58,12 @@ function toError(status, body) {
   return error;
 }
 
-async function rawRequest(path, { method = "GET", body, headers = {}, retry = true } = {}) {
+async function rawRequest(path, { method = "GET", body, headers = {}, retry = true, signal } = {}) {
   const hasBody = body !== undefined && body !== null;
   const response = await fetch(`${BASE}${path}`, {
     method,
     credentials: "include",
+    signal,
     headers: {
       ...(hasBody ? { "Content-Type": "application/json" } : {}),
       ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
@@ -45,11 +73,9 @@ async function rawRequest(path, { method = "GET", body, headers = {}, retry = tr
   });
 
   if (response.status === 401 && retry && !path.startsWith("/api/v1/auth/")) {
-    const refreshed = await rawRequest("/api/v1/auth/refresh", { method: "POST", retry: false });
-    if (refreshed.ok) {
-      const data = await parseBody(refreshed);
-      if (data && data.access_token) setAccessToken(data.access_token);
-      return rawRequest(path, { method, body, headers, retry: false });
+    const ok = await refreshAccessToken();
+    if (ok) {
+      return rawRequest(path, { method, body, headers, retry: false, signal });
     }
   }
   return response;
@@ -137,12 +163,16 @@ export const executionsApi = {
     }),
   list: () => request("/api/v1/executions?limit=20"),
   get: (id) => request(`/api/v1/executions/${id}`),
-  retry: (id) => request(`/api/v1/executions/${id}/retry`, { method: "POST" }),
+  retry: (id, idempotencyKey) =>
+    request(`/api/v1/executions/${id}/retry`, {
+      method: "POST",
+      headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {},
+    }),
 };
 
 export const opsApi = {
   dashboard: () => request("/api/v1/dashboard/summary"),
-  transactions: (query = "") => request(`/api/v1/transactions?limit=20${query}`),
+  transactions: (query = "", options = {}) => request(`/api/v1/transactions?limit=20${query}`, options),
   transaction: (id) => request(`/api/v1/transactions/${id}`),
   receipt: (id, format = "csv") => download(`/api/v1/transactions/${id}/receipt?format=${format}`, `receipt.${format}`),
   statement: (format = "csv") => download(`/api/v1/statements?format=${format}`, `statement.${format}`),

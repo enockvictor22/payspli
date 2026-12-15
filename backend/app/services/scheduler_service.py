@@ -47,37 +47,38 @@ def run_tick(
     failed: list[dict] = []
     users = db.scalars(select(User).where(User.status == "active")).all()
     for user in users:
-        cycle = income_service.derive_pay_cycle_key(user, now)
-        if db.scalar(
-            select(SplitExecution).where(
-                SplitExecution.user_id == user.id,
-                SplitExecution.pay_cycle_key == cycle,
-            )
-        ) is not None:
-            continue
-        event = db.scalar(
-            select(IncomeEvent)
-            .where(
-                IncomeEvent.user_id == user.id,
-                IncomeEvent.pay_cycle_key == cycle,
-            )
-            .order_by(IncomeEvent.received_at.desc())
-            .limit(1)
-        )
-        if event is None:
-            if not _already_notified(db, user.id, cycle):
-                notify(
-                    db, user,
-                    type="income_missing",
-                    title="No income recorded for this pay cycle",
-                    body=f"We have not recorded income for cycle {cycle} yet, so your split has not run. Add or simulate income to run it.",
-                    email_subject="PaySplit: income not recorded yet",
-                    email_text=f"No income has been recorded for cycle {cycle}, so your scheduled split did not run.",
-                )
-                db.commit()
-            skipped_missing.append(str(user.id))
-            continue
+        cycle: str | None = None
         try:
+            cycle = income_service.derive_pay_cycle_key(user, now)
+            if db.scalar(
+                select(SplitExecution).where(
+                    SplitExecution.user_id == user.id,
+                    SplitExecution.pay_cycle_key == cycle,
+                )
+            ) is not None:
+                continue
+            event = db.scalar(
+                select(IncomeEvent)
+                .where(
+                    IncomeEvent.user_id == user.id,
+                    IncomeEvent.pay_cycle_key == cycle,
+                )
+                .order_by(IncomeEvent.received_at.desc())
+                .limit(1)
+            )
+            if event is None:
+                if not _already_notified(db, user.id, cycle):
+                    notify(
+                        db, user,
+                        type="income_missing",
+                        title="No income recorded for this pay cycle",
+                        body=f"We have not recorded income for cycle {cycle} yet, so your split has not run. Add or simulate income to run it.",
+                        email_subject="PaySplit: income not recorded yet",
+                        email_text=f"No income has been recorded for cycle {cycle}, so your scheduled split did not run.",
+                    )
+                    db.commit()
+                skipped_missing.append(str(user.id))
+                continue
             execution_service.execute_split(
                 db,
                 user,

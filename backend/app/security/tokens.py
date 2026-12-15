@@ -57,13 +57,25 @@ def _b64decode(data: str) -> bytes:
     return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
 
 
-def create_signed_token(user_id: uuid.UUID, purpose: str, ttl_minutes: int) -> str:
+def _context_digest(context: str) -> str:
+    return hashlib.sha256(context.encode()).hexdigest()[:16]
+
+
+def create_signed_token(
+    user_id: uuid.UUID,
+    purpose: str,
+    ttl_minutes: int,
+    *,
+    context: str | None = None,
+) -> str:
     settings = get_settings()
-    payload = {
+    payload: dict[str, object] = {
         "sub": str(user_id),
         "purpose": purpose,
         "exp": int(time.time()) + ttl_minutes * 60,
     }
+    if context is not None:
+        payload["ctx"] = _context_digest(context)
     encoded = _b64encode(json.dumps(payload, separators=(",", ":")).encode())
     signature = hmac.new(
         settings.jwt_secret_key.encode(), encoded.encode(), hashlib.sha256
@@ -71,7 +83,7 @@ def create_signed_token(user_id: uuid.UUID, purpose: str, ttl_minutes: int) -> s
     return f"{encoded}.{_b64encode(signature)}"
 
 
-def verify_signed_token(token: str, purpose: str) -> uuid.UUID:
+def verify_signed_token_with_context(token: str, purpose: str) -> tuple[uuid.UUID, str | None]:
     settings = get_settings()
     try:
         encoded, signature = token.split(".", 1)
@@ -87,4 +99,16 @@ def verify_signed_token(token: str, purpose: str) -> uuid.UUID:
         raise ValueError("wrong token purpose")
     if int(payload.get("exp", 0)) < int(time.time()):
         raise ValueError("token expired")
-    return uuid.UUID(payload["sub"])
+    ctx = payload.get("ctx")
+    return uuid.UUID(payload["sub"]), str(ctx) if ctx is not None else None
+
+
+def verify_signed_token(token: str, purpose: str) -> uuid.UUID:
+    user_id, _ = verify_signed_token_with_context(token, purpose)
+    return user_id
+
+
+def matches_token_context(token_context: str | None, expected_context: str) -> bool:
+    if not token_context:
+        return False
+    return hmac.compare_digest(token_context, _context_digest(expected_context))

@@ -39,8 +39,8 @@ def _set_refresh_cookie(response: Response, raw_refresh: str) -> None:
         REFRESH_COOKIE,
         raw_refresh,
         httponly=True,
-        secure=settings.environment == "production",
-        samesite="lax",
+        secure=settings.environment == "production" or settings.cookie_samesite == "none",
+        samesite=settings.cookie_samesite,
         path="/api/v1/auth",
         max_age=settings.refresh_token_expire_days * 24 * 60 * 60,
     )
@@ -148,8 +148,16 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db)):
     raw = request.cookies.get(REFRESH_COOKIE)
     if raw:
         auth_service.revoke_session_by_token(db, raw)
-    response.delete_cookie(REFRESH_COOKIE, path="/api/v1/auth")
-    return Response(status_code=204)
+    settings = get_settings()
+    response.delete_cookie(
+        REFRESH_COOKIE,
+        path="/api/v1/auth",
+        httponly=True,
+        secure=settings.environment == "production" or settings.cookie_samesite == "none",
+        samesite=settings.cookie_samesite,
+    )
+    response.status_code = 204
+    return response
 
 
 @router.get("/sessions", response_model=list[SessionPublic])

@@ -11,6 +11,7 @@ import time
 
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.errors import ApiError
@@ -22,6 +23,9 @@ from app.services import execution_service, income_service, kyc_service
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 
+ALLOWED_PAYMENT_PROVIDERS = frozenset({"hepaid"})
+ALLOWED_KYC_PROVIDERS = frozenset({"dojah"})
+
 
 def _secret_for(provider: str) -> str:
     settings = get_settings()
@@ -29,7 +33,7 @@ def _secret_for(provider: str) -> str:
         return settings.hepaid_webhook_secret
     if provider == "dojah":
         return settings.dojah_webhook_secret
-    return settings.webhook_secret
+    return ""
 
 
 def _verify_signature(provider: str, raw: bytes, signature: str | None) -> bool:
@@ -103,8 +107,12 @@ def _store_event(
         signature_verified=True,
         processing_status="received",
     )
-    db.add(event)
-    db.flush()
+    try:
+        with db.begin_nested():
+            db.add(event)
+            db.flush()
+    except IntegrityError:
+        return None
     return event
 
 
@@ -141,7 +149,7 @@ def _record_hepaid_virtual_account_credit(db: Session, payload: dict, raw: bytes
     account = db.scalar(
         select(HePaidVirtualAccount).where(
             HePaidVirtualAccount.provider_reference == account_reference,
-            HePaidVirtualAccount.status == "active",
+            HePaidVirtualAccount.status.in_(("active", "provisioning")),
         )
     )
     if account is None:
@@ -157,6 +165,8 @@ def _record_hepaid_virtual_account_credit(db: Session, payload: dict, raw: bytes
         event.processing_status = "ignored_unsupported_or_unsettled"
         db.commit()
         return {"received": True, "duplicate": False}
+    if account.status == "provisioning":
+        account.status = "active"
     already_booked = db.scalar(
         select(IncomeEvent).where(IncomeEvent.external_reference == reference)
     )
@@ -166,16 +176,20 @@ def _record_hepaid_virtual_account_credit(db: Session, payload: dict, raw: bytes
             event.processing_status = "ignored_unknown_user"
             db.commit()
             return {"received": True, "duplicate": False}
-        income_service.record_income_event(
-            db,
-            user,
-            amount_minor=amount_minor,
-            currency=currency,
-            income_source_id=account.income_source_id,
-            is_simulated=False,
-            external_reference=reference,
-            commit=False,
-        )
+        try:
+            with db.begin_nested():
+                income_service.record_income_event(
+                    db,
+                    user,
+                    amount_minor=amount_minor,
+                    currency=currency,
+                    income_source_id=account.income_source_id,
+                    is_simulated=False,
+                    external_reference=reference,
+                    commit=False,
+                )
+        except IntegrityError:
+            pass
     event.processing_status = "processed"
     db.commit()
     return {"received": True, "duplicate": False}
@@ -219,7 +233,10 @@ def _handle_hepaid_webhook(db: Session, payload: dict, raw: bytes) -> dict:
         return {"received": True, "duplicate": True}
     attempt = db.scalar(
         select(PaymentAttempt)
-        .where(PaymentAttempt.provider_reference == reference)
+        .where(
+            PaymentAttempt.provider == "hepaid",
+            PaymentAttempt.provider_reference == reference,
+        )
         .order_by(PaymentAttempt.attempt_number.desc())
         .limit(1)
     )
@@ -236,6 +253,8 @@ def _handle_hepaid_webhook(db: Session, payload: dict, raw: bytes) -> dict:
 
 @router.post("/payments/{provider}")
 async def payment_webhook(provider: str, request: Request, db: Session = Depends(get_db)):
+    if provider not in ALLOWED_PAYMENT_PROVIDERS:
+        raise ApiError(404, "NOT_FOUND", "Unknown payment webhook provider.")
     if not _secret_for(provider):
         raise ApiError(503, "PROVIDER_ERROR", "Webhook endpoint is not configured.")
     raw = await request.body()
@@ -251,42 +270,7 @@ async def payment_webhook(provider: str, request: Request, db: Session = Depends
         raise ApiError(400, "VALIDATION_ERROR", "Invalid JSON payload.")
     if not isinstance(payload, dict):
         raise ApiError(400, "VALIDATION_ERROR", "Invalid webhook payload.")
-    if provider == "hepaid":
-        return _handle_hepaid_webhook(db, payload, raw)
-
-    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-    event_id = str(
-        payload.get("event_id") or payload.get("id") or data.get("id") or data.get("reference") or ""
-    )
-    reference = str(
-        data.get("reference") or payload.get("provider_reference") or payload.get("reference") or ""
-    )
-    if not event_id or not reference:
-        raise ApiError(400, "VALIDATION_ERROR", "Webhook payload is missing identifiers.")
-    status = _normalize_payment_status(str(data.get("status") or payload.get("status") or ""))
-    event = _store_event(
-        db, provider=provider, event_id=event_id,
-        event_type=str(payload.get("event") or payload.get("event_type") or ""),
-        raw=raw,
-        redacted={"provider_reference": reference, "status": status},
-    )
-    if event is None:
-        return {"received": True, "duplicate": True}
-    attempt = db.scalar(
-        select(PaymentAttempt)
-        .where(PaymentAttempt.provider_reference == reference)
-        .order_by(PaymentAttempt.attempt_number.desc())
-        .limit(1)
-    )
-    if attempt is not None:
-        execution_service.apply_payment_result(
-            db, attempt, PaymentTransferResult(status=status, provider_reference=reference)
-        )
-        event.processing_status = "processed"
-    else:
-        event.processing_status = "ignored_unknown_reference"
-    db.commit()
-    return {"received": True, "duplicate": False}
+    return _handle_hepaid_webhook(db, payload, raw)
 
 
 def _dojah_widget_outcome(payload: dict) -> tuple[str, str, str]:
@@ -322,6 +306,8 @@ def _dojah_widget_outcome(payload: dict) -> tuple[str, str, str]:
 
 @router.post("/kyc/{provider}")
 async def kyc_webhook(provider: str, request: Request, db: Session = Depends(get_db)):
+    if provider not in ALLOWED_KYC_PROVIDERS:
+        raise ApiError(404, "NOT_FOUND", "Unknown KYC webhook provider.")
     if not _secret_for(provider):
         raise ApiError(503, "PROVIDER_ERROR", "Webhook endpoint is not configured.")
     raw = await request.body()
@@ -334,37 +320,30 @@ async def kyc_webhook(provider: str, request: Request, db: Session = Depends(get
     if not isinstance(payload, dict):
         raise ApiError(400, "VALIDATION_ERROR", "Invalid webhook payload.")
 
-    if provider == "dojah":
-        raw_status, reference, lifecycle = _dojah_widget_outcome(payload)
-        if not reference:
-            raise ApiError(400, "VALIDATION_ERROR", "Dojah webhook is missing reference_id.")
-        # Widget events do not always include a unique event ID. Digest-based
-        # fallback is deterministic for Dojah's retry of the same raw event.
-        event_id = str(payload.get("event_id") or payload.get("id") or hashlib.sha256(raw).hexdigest())
-        event_type = "kyc_widget"
-    else:
-        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-        event_id = str(payload.get("event_id") or payload.get("id") or data.get("id") or "")
-        reference = str(data.get("reference") or payload.get("provider_reference") or payload.get("reference") or "")
-        raw_status = str(data.get("status") or payload.get("status") or "")
-        lifecycle = raw_status
-        if not event_id or not reference:
-            raise ApiError(400, "VALIDATION_ERROR", "Webhook payload is missing identifiers.")
-        event_type = str(payload.get("event") or payload.get("event_type") or "")
+    raw_status, reference, _lifecycle = _dojah_widget_outcome(payload)
+    if not reference:
+        raise ApiError(400, "VALIDATION_ERROR", "Dojah webhook is missing reference_id.")
+    # Widget events do not always include a unique event ID. Digest-based
+    # fallback is deterministic for Dojah's retry of the same raw event.
+    event_id = str(payload.get("event_id") or payload.get("id") or hashlib.sha256(raw).hexdigest())
+    event_type = "kyc_widget"
 
-    safe_status = raw_status if provider == "dojah" else kyc_service.normalize_status(raw_status)
     event = _store_event(
         db,
         provider=provider,
         event_id=event_id,
         event_type=event_type,
         raw=raw,
-        redacted={"provider_reference": reference, "status": safe_status},
+        redacted={"provider_reference": reference, "status": raw_status},
     )
     if event is None:
         return {"received": True, "duplicate": True}
     handled = kyc_service.handle_webhook(
-        db, provider_name=provider, provider_reference=reference, raw_status=raw_status
+        db,
+        provider_name=provider,
+        provider_reference=reference,
+        raw_status=raw_status,
+        commit=False,
     )
     event.processing_status = "processed" if handled else "ignored_unknown_reference"
     db.commit()

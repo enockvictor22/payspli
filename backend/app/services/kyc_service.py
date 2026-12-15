@@ -84,7 +84,13 @@ def refresh_status(
     return _apply_status(db, latest, normalize_status(result.status))
 
 
-def _apply_status(db: Session, verification: KycVerification, new_status: str) -> KycVerification:
+def _apply_status(
+    db: Session,
+    verification: KycVerification,
+    new_status: str,
+    *,
+    commit: bool = True,
+) -> KycVerification:
     if verification.status == new_status:
         return verification
     # Terminal outcomes are immutable for a session. A retry creates a new row,
@@ -110,21 +116,30 @@ def _apply_status(db: Session, verification: KycVerification, new_status: str) -
             email_subject="PaySplit verification update",
             email_text=f"Your PaySplit identity verification is now '{new_status}'.",
         )
-    db.commit()
-    db.refresh(verification)
+    if commit:
+        db.commit()
+        db.refresh(verification)
+    else:
+        db.flush()
     return verification
 
 
 def handle_webhook(
-    db: Session, *, provider_name: str, provider_reference: str, raw_status: str | None
+    db: Session,
+    *,
+    provider_name: str,
+    provider_reference: str,
+    raw_status: str | None,
+    commit: bool = True,
 ) -> bool:
     """Update the verification row for a provider reference. False if unknown."""
     verification = db.scalar(
         select(KycVerification).where(
-            KycVerification.provider_reference == provider_reference
+            KycVerification.provider == provider_name,
+            KycVerification.provider_reference == provider_reference,
         )
     )
     if verification is None:
         return False
-    _apply_status(db, verification, normalize_status(raw_status))
+    _apply_status(db, verification, normalize_status(raw_status), commit=commit)
     return True

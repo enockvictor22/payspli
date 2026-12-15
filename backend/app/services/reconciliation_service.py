@@ -9,7 +9,7 @@ posted ledger (reversal is a deliberate, separate operation).
 import logging
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.integrations.payments.port import PaymentProvider
@@ -24,7 +24,13 @@ logger = logging.getLogger(__name__)
 def run_reconciliation(db: Session, provider: PaymentProvider, *, limit: int = 500) -> dict:
     attempts = db.scalars(
         select(PaymentAttempt)
-        .where(PaymentAttempt.provider_reference.is_not(None))
+        .where(
+            PaymentAttempt.provider_reference.is_not(None),
+            or_(
+                PaymentAttempt.status == "pending",
+                PaymentAttempt.reconciled_at.is_(None),
+            ),
+        )
         .order_by(PaymentAttempt.updated_at.desc())
         .limit(limit)
     ).all()
@@ -40,7 +46,7 @@ def run_reconciliation(db: Session, provider: PaymentProvider, *, limit: int = 5
         attempt.provider_status = result.status
         attempt.reconciled_at = now
         mismatch = result.status != attempt.status and (
-            result.status == "success" or attempt.status == "success"
+            result.status in {"success", "reversed"} or attempt.status == "success"
         )
         if mismatch:
             mismatches += 1
@@ -70,9 +76,14 @@ def run_reconciliation(db: Session, provider: PaymentProvider, *, limit: int = 5
                             f"'{result.status}' at the provider. Review this transaction."
                         ),
                     )
-            if result.status == "success" and attempt.status != "success":
-                if execution_service.apply_payment_result(db, attempt, result):
-                    applied += 1
+        # Apply definitive transitions: pending -> success/failed/reversed, or failed -> success.
+        should_apply = (
+            (attempt.status == "pending" and result.status in {"success", "failed", "reversed"})
+            or (attempt.status != "success" and result.status == "success")
+        )
+        if should_apply:
+            if execution_service.apply_payment_result(db, attempt, result):
+                applied += 1
         db.flush()
     db.commit()
     return {"checked": checked, "mismatches": mismatches, "applied": applied}
