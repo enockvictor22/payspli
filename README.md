@@ -1,7 +1,7 @@
 # PaySplit — Product & Engineering Documentation
 
 **Version:** 1.1  
-**Prepared:** 8 December 2026; decisions frozen 9 December 2026  
+**Prepared:** December 2026;  
 **Product:** PaySplit — fintech salary-splitter
 
 This pack separates the PaySplit product and engineering specification into practical documents:
