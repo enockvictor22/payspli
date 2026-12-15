@@ -71,7 +71,7 @@ def root() -> dict[str, str]:
         "docs": "/docs",
         "health": "/health",
         "api_base": "/api/v1",
-        "frontend": "http://localhost:5173",
+        "frontend": settings.frontend_base_url,
     }
 
 
