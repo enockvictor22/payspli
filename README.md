@@ -5,7 +5,7 @@
 ## Live Links
 
 - **Live Web App:** _Add your deployed Vercel URL here before submission_
-- **Live API OpenAPI Docs:** _Add `<your-render-backend-url>/docs` here before submission_
+- **Live API OpenAPI Docs:** https://paysplit-ruby.vercel.app/docs
 - **Demo Video (3–5 min):** _Add your Loom / YouTube / Drive link here before submission_
 - **Tool-Choice Writeup:** [`docs/Tool-Choices.md`](docs/Tool-Choices.md)
 
