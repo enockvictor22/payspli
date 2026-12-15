@@ -1,21 +1,24 @@
 """KYC session and status endpoints."""
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy.orm import Session
 
 from app.api.errors import ApiError
+from app.config import get_settings
 from app.database import get_db
 from app.integrations.verification.router import get_verification_provider
 from app.models import User
 from app.security.dependencies import get_current_user
+from app.security.rate_limit import limiter
 from app.services import kyc_service
-from app.config import get_settings
 
 router = APIRouter(prefix="/kyc", tags=["kyc"])
 
 
 @router.post("/sessions", status_code=201)
+@limiter.limit("10/minute")
 def start_kyc_session(
+    request: Request,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):

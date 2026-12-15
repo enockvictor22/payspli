@@ -53,20 +53,19 @@ def dashboard_summary(
     db: Session = Depends(get_db),
 ):
     available = ledger_service.ensure_user_available_account(db, user.id)
-    db.commit()
     wallets = db.scalars(select(Wallet).where(Wallet.user_id == user.id)).all()
-    wallet_balances = []
-    for wallet in wallets:
-        account = ledger_service.ensure_wallet_account(db, wallet)
+    wallet_accounts = [ledger_service.ensure_wallet_account(db, wallet) for wallet in wallets]
+    if db.new:
         db.commit()
-        wallet_balances.append(
-            WalletBalancePublic(
-                wallet_id=wallet.id,
-                name=wallet.name,
-                currency=wallet.currency,
-                balance_minor=ledger_service.get_posted_balance(db, account.id, wallet.currency),
-            )
+    wallet_balances = [
+        WalletBalancePublic(
+            wallet_id=wallet.id,
+            name=wallet.name,
+            currency=wallet.currency,
+            balance_minor=ledger_service.get_posted_balance(db, account.id, wallet.currency),
         )
+        for wallet, account in zip(wallets, wallet_accounts)
+    ]
     latest_kyc = db.scalar(
         select(KycVerification.status)
         .where(KycVerification.user_id == user.id)
@@ -98,10 +97,29 @@ def dashboard_summary(
         }
         latest_execution = db.scalar(
             select(SplitExecution)
-            .where(SplitExecution.user_id == user.id)
+            .where(
+                SplitExecution.user_id == user.id,
+                SplitExecution.income_event_id == latest_event.id,
+            )
             .order_by(SplitExecution.created_at.desc())
             .limit(1)
         )
+        if latest_execution is None:
+            latest_execution = db.scalar(
+                select(SplitExecution)
+                .where(
+                    SplitExecution.user_id == user.id,
+                    SplitExecution.pay_cycle_key == latest_event.pay_cycle_key,
+                )
+                .order_by(SplitExecution.created_at.desc())
+                .limit(1)
+            )
+        rules_by_id = {
+            r.id: r
+            for r in db.scalars(
+                select(SplitRule).where(SplitRule.user_id == user.id)
+            ).all()
+        }
         if latest_execution is not None:
             total_allocated = latest_execution.total_allocated_minor
             allocs = db.scalars(
@@ -110,11 +128,13 @@ def dashboard_summary(
                 .order_by(ExecutionAllocation.created_at, ExecutionAllocation.id)
             ).all()
             for alloc in allocs:
-                rule = db.get(SplitRule, alloc.split_rule_id) if alloc.split_rule_id else None
+                rule = rules_by_id.get(alloc.split_rule_id) if alloc.split_rule_id else None
                 breakdown.append(
                     {
                         "label": rule.name if rule else "Allocation",
-                        "amount_minor": alloc.actual_amount_minor or alloc.planned_amount_minor,
+                        "amount_minor": alloc.actual_amount_minor
+                        if alloc.actual_amount_minor is not None
+                        else alloc.planned_amount_minor,
                         "destination_type": alloc.destination_type,
                         "destination_id": alloc.destination_id,
                     }
@@ -127,14 +147,9 @@ def dashboard_summary(
                     currency=latest_event.currency,
                 )
                 total_allocated = plan["total_allocated_minor"]
-                rules_by_id = {
-                    str(r.id): r
-                    for r in db.scalars(
-                        select(SplitRule).where(SplitRule.user_id == user.id)
-                    ).all()
-                }
+                rules_by_str = {str(rid): r for rid, r in rules_by_id.items()}
                 for item in plan["allocations"]:
-                    rule = rules_by_id.get(item["rule_id"])
+                    rule = rules_by_str.get(item["rule_id"])
                     breakdown.append(
                         {
                             "label": item["label"],

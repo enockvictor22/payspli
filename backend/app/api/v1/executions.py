@@ -115,10 +115,15 @@ def get_execution(
 @router.post("/{execution_id}/retry", response_model=ExecutionPublic)
 def retry_execution(
     execution_id: str,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     execution = execution_service.retry_failed_allocations(
-        db, user, execution_id=_parse_id(execution_id), provider=get_payment_provider()
+        db,
+        user,
+        execution_id=_parse_id(execution_id),
+        provider=get_payment_provider(),
+        idempotency_key=idempotency_key,
     )
     return _public(db, execution)

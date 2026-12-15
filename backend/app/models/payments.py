@@ -65,6 +65,7 @@ class Transaction(Base):
             "amount_minor >= 0", name="transactions_amount_nonnegative"
         ),
         Index("transactions_user_created_idx", "user_id", text("created_at DESC")),
+        Index("transactions_allocation_id_idx", "execution_allocation_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
@@ -73,6 +74,9 @@ class Transaction(Base):
     )
     execution_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("split_executions.id", ondelete="SET NULL")
+    )
+    execution_allocation_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("execution_allocations.id", ondelete="SET NULL")
     )
     payment_attempt_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("payment_attempts.id", ondelete="SET NULL")

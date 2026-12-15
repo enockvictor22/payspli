@@ -99,7 +99,7 @@ export function Loading({ message = "Loading…" }) {
 
 export function ErrorBox({ error }) {
   if (!error) return null;
-  const message = error.message || "Something went wrong.";
+  const message = typeof error === "string" ? error : error.message || "Something went wrong.";
   return (
     <p className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800" role="alert">
       {message}

@@ -1,10 +1,9 @@
 """Notification creation + optional email dispatch (Phase 8.4).
 
 In-app records are always written; email is best-effort via the Brevo
-sender (no-op without a configured key) and carries no secrets.
+sender (no-op without a configured key) and is only dispatched when the
+user's email address has been verified (docs/Security.md §1).
 """
-
-import uuid
 
 from sqlalchemy.orm import Session
 
@@ -25,6 +24,6 @@ def notify(
     notification = Notification(user_id=user.id, type=type, title=title, body=body)
     db.add(notification)
     db.flush()
-    if email_subject and email_text:
+    if email_subject and email_text and user.email_verified_at is not None:
         send_email(user.email, email_subject, email_text)
     return notification

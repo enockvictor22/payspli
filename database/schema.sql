@@ -75,6 +75,24 @@ CREATE TABLE income_sources (
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+CREATE TABLE hepaid_virtual_accounts (
+    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id             UUID NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    income_source_id    UUID NOT NULL UNIQUE REFERENCES income_sources (id) ON DELETE CASCADE,
+    provider_reference  TEXT NOT NULL UNIQUE,
+    provider_account_id TEXT UNIQUE,
+    account_name        TEXT,
+    accounts            JSON NOT NULL DEFAULT '[]',
+    currency            CHAR(3) NOT NULL DEFAULT 'NGN',
+    status              TEXT NOT NULL DEFAULT 'provisioning'
+                        CHECK (status IN ('provisioning', 'active', 'failed', 'inactive')),
+    identity_type       TEXT,
+    consent_at          TIMESTAMPTZ NOT NULL,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT hepaid_virtual_accounts_user_key UNIQUE (user_id)
+);
+
 CREATE TABLE income_events (
     id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     -- RESTRICT: financial history is retained after account closure (Database-Design.md §3A).
@@ -147,7 +165,7 @@ CREATE TABLE split_executions (
     user_id             UUID NOT NULL REFERENCES users (id) ON DELETE RESTRICT,
     income_event_id     UUID NOT NULL REFERENCES income_events (id) ON DELETE RESTRICT,
     pay_cycle_key       TEXT NOT NULL,
-    idempotency_key     TEXT NOT NULL UNIQUE,
+    idempotency_key     TEXT NOT NULL,
     status              TEXT NOT NULL DEFAULT 'draft'
                         CHECK (status IN ('draft', 'pending', 'partial', 'success', 'failed')),
     total_income_minor    BIGINT NOT NULL CHECK (total_income_minor >= 0),
@@ -156,8 +174,9 @@ CREATE TABLE split_executions (
     currency            CHAR(3) NOT NULL DEFAULT 'NGN',
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
-    -- One execution per user + pay cycle.
-    CONSTRAINT split_executions_user_cycle_key UNIQUE (user_id, pay_cycle_key)
+    -- One execution per user + pay cycle, and per-user idempotency keys.
+    CONSTRAINT split_executions_user_cycle_key UNIQUE (user_id, pay_cycle_key),
+    CONSTRAINT split_executions_user_idempotency_key UNIQUE (user_id, idempotency_key)
 );
 
 CREATE TABLE execution_allocations (
@@ -194,18 +213,19 @@ CREATE TABLE payment_attempts (
 );
 
 CREATE TABLE transactions (
-    id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id           UUID NOT NULL REFERENCES users (id) ON DELETE RESTRICT,
-    execution_id      UUID REFERENCES split_executions (id) ON DELETE SET NULL,
-    payment_attempt_id UUID REFERENCES payment_attempts (id) ON DELETE SET NULL,
-    type              TEXT NOT NULL,
-    amount_minor      BIGINT NOT NULL CHECK (amount_minor >= 0),
-    currency          CHAR(3) NOT NULL DEFAULT 'NGN',
+    id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id                 UUID NOT NULL REFERENCES users (id) ON DELETE RESTRICT,
+    execution_id            UUID REFERENCES split_executions (id) ON DELETE SET NULL,
+    execution_allocation_id UUID REFERENCES execution_allocations (id) ON DELETE SET NULL,
+    payment_attempt_id      UUID REFERENCES payment_attempts (id) ON DELETE SET NULL,
+    type                    TEXT NOT NULL,
+    amount_minor            BIGINT NOT NULL CHECK (amount_minor >= 0),
+    currency                CHAR(3) NOT NULL DEFAULT 'NGN',
     -- User-facing projection of executions/payment_attempts; never edited independently.
-    status            TEXT NOT NULL
-                      CHECK (status IN ('pending', 'success', 'failed', 'retrying')),
-    description       TEXT,
-    created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+    status                  TEXT NOT NULL
+                            CHECK (status IN ('pending', 'success', 'failed', 'retrying')),
+    description             TEXT,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE TABLE accounts (
@@ -296,6 +316,8 @@ CREATE INDEX sessions_user_id_idx ON sessions (user_id);
 CREATE INDEX kyc_verifications_user_id_idx ON kyc_verifications (user_id);
 CREATE INDEX income_events_user_received_idx ON income_events (user_id, received_at DESC);
 CREATE INDEX income_events_user_cycle_idx ON income_events (user_id, pay_cycle_key);
+CREATE UNIQUE INDEX income_events_external_reference_unique_idx
+    ON income_events (external_reference) WHERE external_reference IS NOT NULL;
 CREATE INDEX wallets_user_id_idx ON wallets (user_id);
 CREATE INDEX beneficiaries_user_id_idx ON beneficiaries (user_id);
 CREATE INDEX split_rules_user_priority_idx ON split_rules (user_id, priority);
@@ -303,6 +325,7 @@ CREATE INDEX split_executions_user_created_idx ON split_executions (user_id, cre
 CREATE INDEX execution_allocations_execution_id_idx ON execution_allocations (execution_id);
 CREATE INDEX payment_attempts_allocation_idx ON payment_attempts (execution_allocation_id);
 CREATE INDEX transactions_user_created_idx ON transactions (user_id, created_at DESC);
+CREATE INDEX transactions_allocation_id_idx ON transactions (execution_allocation_id);
 CREATE INDEX ledger_entries_journal_id_idx ON ledger_entries (journal_id);
 CREATE INDEX notifications_user_created_idx ON notifications (user_id, created_at DESC);
 CREATE INDEX audit_logs_user_created_idx ON audit_logs (user_id, created_at DESC);

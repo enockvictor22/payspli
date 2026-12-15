@@ -4,7 +4,7 @@ import { ArrowDownLeft, ArrowDownToLine, ArrowUpRight, Bell, ChevronLeft, Chevro
 
 import { EmptyState, ErrorBox, Field, Loading, PageHeader, StatusBadge } from "../components/common";
 import BrandLogo from "../components/BrandLogo";
-import { beneficiariesApi, walletsApi } from "../services/api";
+import { beneficiariesApi, paymentsApi, walletsApi } from "../services/api";
 
 const PREVIEW_WALLETS = [
   { id: "trip", name: "Dec Trip Fund", category: "Vacation", balance: "₦220,000", target: "₦50,000", progress: 30, accent: "green" },
@@ -149,6 +149,9 @@ export function WalletsPage() {
 export function BeneficiariesPage() {
   const isReferencePreview = import.meta.env.DEV && new URLSearchParams(window.location.search).get("destinationsPreview") === "1";
   const [items, setItems] = useState(null);
+  const [banks, setBanks] = useState([]);
+  const [resolving, setResolving] = useState(false);
+  const [resolvedName, setResolvedName] = useState("");
   const [error, setError] = useState(null);
   const [form, setForm] = useState({
     display_name: "", beneficiary_type: "person", provider: "hepaid", bank_code: "", account_number: "",
@@ -169,6 +172,42 @@ export function BeneficiariesPage() {
     load();
   }, [load]);
 
+  useEffect(() => {
+    if (isReferencePreview) return undefined;
+    let active = true;
+    paymentsApi
+      .banks()
+      .then((res) => {
+        if (active && Array.isArray(res?.items)) setBanks(res.items);
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [isReferencePreview]);
+
+  async function onResolveAccount() {
+    if (!form.bank_code.trim() || form.account_number.trim().length !== 10) return;
+    setResolving(true);
+    setError(null);
+    setResolvedName("");
+    try {
+      const res = await paymentsApi.resolveHePaidAccount({
+        bank_code: form.bank_code.trim(),
+        account_number: form.account_number.trim(),
+      });
+      if (res?.account_name) {
+        setResolvedName(res.account_name);
+        setForm((current) => ({
+          ...current,
+          display_name: current.display_name.trim() ? current.display_name : res.account_name,
+        }));
+      }
+    } catch (err) {
+      setError(err);
+    } finally {
+      setResolving(false);
+    }
+  }
+
   async function onCreate(event) {
     event.preventDefault();
     setError(null);
@@ -180,6 +219,7 @@ export function BeneficiariesPage() {
         payout_details: { bank_code: form.bank_code, account_number: form.account_number },
       });
       setForm({ display_name: "", beneficiary_type: "person", provider: "hepaid", bank_code: "", account_number: "" });
+      setResolvedName("");
       await load();
     } catch (err) {
       setError(err);
@@ -216,11 +256,65 @@ export function BeneficiariesPage() {
             <option value="business">Business</option>
           </select>
         </Field>
-        <Field label="Bank code">
-          <input className="input" required value={form.bank_code} onChange={(e) => setForm({ ...form, bank_code: e.target.value })} placeholder="e.g. 058" />
+        <Field label={banks.length ? "Bank" : "Bank code"}>
+          {banks.length ? (
+            <select
+              className="input"
+              required
+              value={form.bank_code}
+              onChange={(e) => {
+                setResolvedName("");
+                setForm({ ...form, bank_code: e.target.value });
+              }}
+            >
+              <option value="">Select bank…</option>
+              {banks.map((bank) => (
+                <option key={bank.code} value={bank.code}>
+                  {bank.name} ({bank.code})
+                </option>
+              ))}
+            </select>
+          ) : (
+            <input
+              className="input"
+              required
+              value={form.bank_code}
+              onChange={(e) => {
+                setResolvedName("");
+                setForm({ ...form, bank_code: e.target.value });
+              }}
+              placeholder="e.g. 058"
+            />
+          )}
         </Field>
         <Field label="Account number">
-          <input className="input" required value={form.account_number} onChange={(e) => setForm({ ...form, account_number: e.target.value })} inputMode="numeric" />
+          <div className="flex gap-2">
+            <input
+              className="input flex-1"
+              required
+              maxLength={10}
+              value={form.account_number}
+              onChange={(e) => {
+                setResolvedName("");
+                setForm({ ...form, account_number: e.target.value.replace(/\D/g, "").slice(0, 10) });
+              }}
+              inputMode="numeric"
+              placeholder="10-digit NUBAN"
+            />
+            <button
+              type="button"
+              className="btn-secondary whitespace-nowrap"
+              disabled={resolving || !form.bank_code.trim() || form.account_number.trim().length !== 10}
+              onClick={onResolveAccount}
+            >
+              {resolving ? "Verifying…" : "Verify"}
+            </button>
+          </div>
+          {resolvedName ? (
+            <p className="mt-1 text-xs font-medium text-green-700" role="status">
+              Verified account name: {resolvedName}
+            </p>
+          ) : null}
         </Field>
         <button className="btn-primary md:col-span-2">Add beneficiary</button>
       </form>

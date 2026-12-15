@@ -21,7 +21,7 @@ import { AllocationDonut, ErrorBox, Field, Loading, StatusBadge } from "../compo
 import SetupChecklistModal from "../components/SetupChecklistModal";
 import BrandLogo from "../components/BrandLogo";
 import { useAuth } from "../context/AuthContext";
-import { beneficiariesApi, executionsApi, incomeApi, opsApi, paymentsApi, rulesApi } from "../services/api";
+import { beneficiariesApi, executionsApi, incomeApi, opsApi, rulesApi } from "../services/api";
 import { formatDateTime, formatMoney, toMinor } from "../utils/format";
 
 const COLORS = ["#33a9f4", "#111315", "#e0e5e9", "#91d6ff", "#81909a", "#168de0"];
@@ -60,9 +60,13 @@ export default function DashboardPage() {
   const [hepaidError, setHePaidError] = useState(null);
   const [accountCopied, setAccountCopied] = useState(false);
   const [preview, setPreview] = useState(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [runBusy, setRunBusy] = useState(false);
+  const [failedExecutions, setFailedExecutions] = useState([]);
+  const [retryingId, setRetryingId] = useState(null);
   const [runMessage, setRunMessage] = useState(null);
-  const [showSetupChecklist, setShowSetupChecklist] = useState(() => new URLSearchParams(window.location.search).get("setup-checklist") === "1");
-  const showSetupDashboardPreview = new URLSearchParams(window.location.search).get("setup-dashboard") === "1";
+  const [showSetupChecklist, setShowSetupChecklist] = useState(() => import.meta.env.DEV && new URLSearchParams(window.location.search).get("setup-checklist") === "1");
+  const showSetupDashboardPreview = import.meta.env.DEV && new URLSearchParams(window.location.search).get("setup-dashboard") === "1";
   const setupStepParam = new URLSearchParams(window.location.search).get("setup-step");
   const setupInitialStep = setupStepParam === "link-account" ? 1 : setupStepParam === "wallets" ? 2 : setupStepParam === "recipients" ? 3 : setupStepParam === "rules" ? 4 : 0;
   const chartRef = useRef(null);
@@ -71,19 +75,28 @@ export default function DashboardPage() {
   const load = useCallback(async () => {
     setError(null);
     const previewParams = new URLSearchParams(window.location.search);
-    if (previewParams.get("setup-dashboard") === "1" || (import.meta.env.DEV && (previewParams.get("figmaPreview") === "1" || previewParams.get("setup-checklist") === "1"))) {
+    if (import.meta.env.DEV && (previewParams.get("setup-dashboard") === "1" || previewParams.get("figmaPreview") === "1" || previewParams.get("setup-checklist") === "1")) {
       setSummary({ available_balance_minor: 85000000, pending_outgoing_minor: 0, currency: "NGN", wallets: [], next_split_date: "28th", kyc_status: "approved", kyc_tier: "tier1_verified", recent_transactions: [], salary: { amount_minor: 85000000, received_at: new Date().toISOString() }, total_allocated_minor: 161000000, allocation_breakdown: [{ destination_type: "wallet", label: "Savings Wallet", amount_minor: 61250000 }, { destination_type: "beneficiary", label: "Recipients", amount_minor: 99750000 }] });
       setBeneficiaries([]);
+      setFailedExecutions([]);
       setNotifications([{ id: "figma-preview-notice", title: "Salary split notification", body: "Split ₦47,500 to Emergency wallet account.", read_at: null, created_at: new Date().toISOString() }]);
       setUnread(1);
       return;
     }
     try {
-      const [dash, bens, notes] = await Promise.all([opsApi.dashboard(), beneficiariesApi.list(), opsApi.notifications()]);
+      const [dash, bens, notes, execs] = await Promise.all([
+        opsApi.dashboard(),
+        beneficiariesApi.list(),
+        opsApi.notifications(),
+        executionsApi.list().catch(() => ({ items: [] })),
+      ]);
       setSummary(dash);
       setBeneficiaries(bens.items || []);
       setNotifications(notes.items || []);
       setUnread((notes.items || []).filter((n) => !n.read_at).length);
+      setFailedExecutions(
+        (execs.items || []).filter((item) => item.status === "failed" || item.status === "partial")
+      );
     } catch (err) { setError(err); }
   }, []);
   useEffect(() => { load(); }, [load]);
@@ -158,24 +171,61 @@ export default function DashboardPage() {
   }
 
   async function onSimulateAndPreview(event) {
-    event.preventDefault(); setError(null); setRunMessage(null);
+    event.preventDefault();
+    if (previewBusy || runBusy) return;
+    setPreviewBusy(true);
+    setError(null);
+    setRunMessage(null);
     try {
       const created = await incomeApi.simulate({ amount_minor: toMinor(incomeMajor) });
       const plan = await rulesApi.preview({ income_amount_minor: created.amount_minor });
       setPreview({ ...plan, income_event_id: created.id });
-    } catch (err) { setError(err); }
+    } catch (err) {
+      setError(err);
+    } finally {
+      setPreviewBusy(false);
+    }
   }
   async function onRunNow() {
+    if (!preview || runBusy) return;
+    setRunBusy(true);
     setError(null);
     try {
-      const created = await executionsApi.create({ income_event_id: preview.income_event_id, expected_total_allocated_minor: preview.total_allocated_minor, expected_remaining_minor: preview.remaining_minor }, `web-${Date.now()}`);
+      const created = await executionsApi.create(
+        {
+          income_event_id: preview.income_event_id,
+          expected_total_allocated_minor: preview.total_allocated_minor,
+          expected_remaining_minor: preview.remaining_minor,
+        },
+        `web:${preview.income_event_id}`,
+      );
       setRunMessage(`Split finished: ${created.status} — allocated ${formatMoney(created.total_allocated_minor)}.`);
-      setPreview(null); await load();
-    } catch (err) { setError(err); }
+      setPreview(null);
+      await load();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setRunBusy(false);
+    }
+  }
+  async function onRetryExecution(exec) {
+    if (retryingId) return;
+    setRetryingId(exec.id);
+    setError(null);
+    setRunMessage(null);
+    try {
+      const updated = await executionsApi.retry(exec.id, `retry:${exec.id}:${exec.updated_at || "1"}`);
+      setRunMessage(`Retry completed for ${updated.pay_cycle_key}: status is now ${updated.status}.`);
+      await load();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setRetryingId(null);
+    }
   }
   function closeSetupChecklist() {
     setShowSetupChecklist(false);
-    navigate("/dashboard?setup-dashboard=1", { replace: true });
+    navigate(import.meta.env.DEV ? "/dashboard?setup-dashboard=1" : "/dashboard", { replace: true });
   }
   function exportTransactions() {
     const rows = [["Description", "Date", "Type", "Amount", "Status"], ...(summary?.recent_transactions || []).map((t) => [t.description || t.type, t.created_at, t.type, (t.amount_minor / 100).toFixed(2), t.status])];
@@ -257,7 +307,39 @@ export default function DashboardPage() {
         {breakdown.length ? <div className="ps-flow-list">{breakdown.slice(0, 5).map((item, i) => <div className="ps-flow-row" key={`${item.destination_id}-${item.label}`}><span className="ps-flow-dot" style={{ background: COLORS[i % COLORS.length] }} /><span>{item.label}</span><div className="ps-flow-track"><i style={{ width: `${percent(item.amount_minor, salaryAmount || allocated)}%`, background: COLORS[i % COLORS.length] }} /></div><b>{formatMoney(item.amount_minor, summary?.currency || "NGN")}</b></div>)}</div> : <div className="ps-flow-empty"><div className="ps-flow-illustration"><span /><span /><span /></div><p>Once you add a split rule, your salary cash flow will appear here.</p><Link to="/rules">Set up split rules <ChevronRight /></Link></div>}
       </section>
 
-      <section className="ps-run-card"><div><h2>Preview a salary split</h2><p>Sandbox only — no real money moves. Review the allocation before confirming.</p></div><form onSubmit={onSimulateAndPreview}><Field label="Income amount (₦)"><input className="input" type="number" min="0.01" step="0.01" required value={incomeMajor} onChange={(e) => setIncomeMajor(e.target.value)} /></Field><button className="ps-main-action"><Send /> Record &amp; preview</button></form>{preview ? <div className="ps-preview-content"><AllocationDonut allocations={preview.allocations} remainingMinor={preview.remaining_minor} totalMinor={preview.income_amount_minor} /><table className="mt-5 w-full text-sm"><tbody>{preview.allocations.map((a) => <tr key={a.rule_id} className="border-b border-neutral-100"><td className="py-2">{a.label}</td><td className="py-2 text-right tabular-nums">{formatMoney(a.amount_minor)}</td></tr>)}<tr className="font-semibold"><td className="py-2">Remaining in available balance</td><td className="py-2 text-right tabular-nums">{formatMoney(preview.remaining_minor)}</td></tr></tbody></table><button type="button" className="btn-accent mt-4" onClick={onRunNow}>Confirm run</button></div> : null}</section>
+      {failedExecutions.length ? (
+        <section className="ps-section-card" style={{ marginTop: 18 }}>
+          <div className="ps-card-heading">
+            <div>
+              <h2>Splits needing attention</h2>
+              <p>Retry failed beneficiary payouts without re-running settled allocations.</p>
+            </div>
+          </div>
+          <div className="ps-activity-list" style={{ marginTop: 12 }}>
+            {failedExecutions.slice(0, 3).map((exec) => (
+              <div className="ps-activity-row" key={exec.id}>
+                <span className="ps-activity-copy">
+                  <b>Cycle {exec.pay_cycle_key}</b>
+                  <small>{formatMoney(exec.total_allocated_minor, exec.currency)} planned · {formatDateTime(exec.created_at)}</small>
+                </span>
+                <span className="ps-activity-amount" style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  <StatusBadge status={exec.status} />
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={retryingId === exec.id}
+                    onClick={() => onRetryExecution(exec)}
+                  >
+                    {retryingId === exec.id ? "Retrying…" : "Retry failed payouts"}
+                  </button>
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : null}
+
+      <section className="ps-run-card"><div><h2>Preview a salary split</h2><p>Sandbox only — no real money moves. Review the allocation before confirming.</p></div><form onSubmit={onSimulateAndPreview}><Field label="Income amount (₦)"><input className="input" type="number" min="0.01" step="0.01" required value={incomeMajor} onChange={(e) => setIncomeMajor(e.target.value)} /></Field><button className="ps-main-action" disabled={previewBusy || runBusy}><Send /> {previewBusy ? "Calculating…" : "Record & preview"}</button></form>{preview ? <div className="ps-preview-content"><AllocationDonut allocations={preview.allocations} remainingMinor={preview.remaining_minor} totalMinor={preview.income_amount_minor} /><table className="mt-5 w-full text-sm"><tbody>{preview.allocations.map((a) => <tr key={a.rule_id} className="border-b border-neutral-100"><td className="py-2">{a.label}</td><td className="py-2 text-right tabular-nums">{formatMoney(a.amount_minor)}</td></tr>)}<tr className="font-semibold"><td className="py-2">Remaining in available balance</td><td className="py-2 text-right tabular-nums">{formatMoney(preview.remaining_minor)}</td></tr></tbody></table><button type="button" className="btn-accent mt-4" disabled={runBusy} onClick={onRunNow}>{runBusy ? "Running split…" : "Confirm run"}</button></div> : null}</section>
     </div>}
     {showSetupChecklist ? <SetupChecklistModal onClose={closeSetupChecklist} referencePreview={import.meta.env.DEV} initialStep={import.meta.env.DEV ? setupInitialStep : 0}/> : null}
     </>

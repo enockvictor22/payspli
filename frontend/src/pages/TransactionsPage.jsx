@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { ArrowDownLeft, ArrowDownToLine, ArrowUpRight, Bell, ChevronLeft, ChevronRight, Search, Wallet } from "lucide-react";
 
@@ -72,30 +72,40 @@ export default function TransactionsPage() {
   const [error, setError] = useState(null);
   const [status, setStatus] = useState("");
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [offset, setOffset] = useState(0);
   const [selected, setSelected] = useState(null);
 
-  const load = useCallback(async () => {
-    setError(null);
-    if (isReferencePreview) { setData({ items: REFERENCE_ROWS, total: 2045, limit: 10, offset: 0 }); return; }
-    const params = new URLSearchParams();
-    params.set("offset", String(offset));
-    if (status) params.set("status", status);
-    if (search) params.set("search", search);
-    try {
-      setData(await opsApi.transactions(`&${params.toString()}`));
-    } catch (err) {
-      setError(err);
-    }
-  }, [status, search, offset, isReferencePreview]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search.trim());
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [search]);
 
   useEffect(() => {
     setOffset(0);
-  }, [status, search]);
+  }, [status, debouncedSearch]);
 
   useEffect(() => {
-    load();
-  }, [load, offset]);
+    if (isReferencePreview) {
+      setData({ items: REFERENCE_ROWS, total: 2045, limit: 10, offset: 0 });
+      return undefined;
+    }
+    const controller = new AbortController();
+    setError(null);
+    const params = new URLSearchParams();
+    params.set("offset", String(offset));
+    if (status) params.set("status", status);
+    if (debouncedSearch) params.set("search", debouncedSearch);
+    opsApi
+      .transactions(`&${params.toString()}`, { signal: controller.signal })
+      .then((result) => setData(result))
+      .catch((err) => {
+        if (err?.name !== "AbortError") setError(err);
+      });
+    return () => controller.abort();
+  }, [status, debouncedSearch, offset, isReferencePreview]);
 
   async function onSelect(id) {
     setError(null);

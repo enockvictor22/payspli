@@ -244,14 +244,14 @@ def test_otp_request_and_verify(env):
     assert reused.status_code == 401
 
 
-def _beneficiary_pending(env):
+def _beneficiary_pending(env, *, provider_name: str = "hepaid"):
     client, factory, _ = env
     user, headers = _headers(factory)
     beneficiary = client.post(
         "/api/v1/beneficiaries",
         headers=headers,
         json={
-            "display_name": "Mother", "beneficiary_type": "person", "provider": "fake",
+            "display_name": "Mother", "beneficiary_type": "person", "provider": provider_name,
             "payout_details": {"account_number": "0123456789"},
         },
     ).json()
@@ -275,6 +275,7 @@ def _beneficiary_pending(env):
         db.commit()
         db_user = db.get(User, user.id)
         provider = FakeProvider(outcomes=["pending"])
+        provider.name = provider_name
         execution, _ = execution_service.execute_split(
             db, db_user, income_event_id=uuid.UUID(event["id"]),
             idempotency_key="wh-1", provider=provider,
@@ -429,3 +430,204 @@ def test_reconciliation_applies_provider_success(env):
         assert allocation.status == "success"
         attempt = db.scalar(select(PaymentAttempt))
         assert attempt.reconciled_at is not None
+        # Already-reconciled terminal attempt is not re-checked on subsequent ticks.
+        second = reconciliation_service.run_reconciliation(db, provider)
+        assert second["checked"] == 0 and second["applied"] == 0
+
+
+def test_reconciliation_applies_provider_failure_on_pending(env):
+    client, factory, user, provider = _beneficiary_pending(env)
+    provider.statuses["ref-1"] = PaymentTransferResult(
+        status="failed", provider_reference="ref-1", failure_code="INSUFFICIENT_LIQUIDITY"
+    )
+
+    with Session(factory.kw["bind"]) as db:
+        summary = reconciliation_service.run_reconciliation(db, provider)
+        assert summary["checked"] == 1 and summary["applied"] == 1
+        allocation = db.scalar(select(ExecutionAllocation))
+        assert allocation.status == "failed"
+
+
+def test_webhook_rejects_unknown_provider_and_scopes_by_provider(env, monkeypatch):
+    import json as _json
+
+    monkeypatch.setattr(get_settings(), "hepaid_webhook_secret", "whsec_test")
+    client, factory, user, provider = _beneficiary_pending(env, provider_name="other_provider")
+
+    assert client.post("/api/v1/webhooks/payments/unknown", json={}).status_code == 404
+    assert client.post("/api/v1/webhooks/kyc/unknown", json={}).status_code == 404
+
+    payload = {
+        "id": "evt-cross-provider",
+        "type": "transfer.succeeded",
+        "data": {"reference": "ref-1", "status": "Succeeded"},
+    }
+    raw = _json.dumps(payload).encode()
+    res = client.post(
+        "/api/v1/webhooks/payments/hepaid",
+        content=raw,
+        headers=_hepaid_headers("whsec_test", raw),
+    )
+    assert res.status_code == 200
+    with Session(factory.kw["bind"]) as db:
+        allocation = db.scalar(select(ExecutionAllocation))
+        # Must stay pending because PaymentAttempt belongs to "other_provider", not "hepaid".
+        assert allocation.status == "pending"
+
+
+def test_hepaid_provisioning_va_credit_promotes_to_active(env, monkeypatch):
+    import json as _json
+
+    client, factory, _ = env
+    monkeypatch.setattr(get_settings(), "hepaid_webhook_secret", "whsec_test")
+    user = _user(factory, email="prov@example.com")
+    with Session(factory.kw["bind"]) as db:
+        source = IncomeSource(user_id=user.id, provider="hepaid", display_name="Salary")
+        db.add(source)
+        db.flush()
+        db.add(
+            HePaidVirtualAccount(
+                user_id=user.id,
+                income_source_id=source.id,
+                provider_reference="psva_prov_1",
+                account_name="Prov User",
+                accounts=[],
+                currency="NGN",
+                status="provisioning",
+                identity_type="NIN",
+                consent_at=datetime.now(timezone.utc),
+            )
+        )
+        db.commit()
+
+    payload = {
+        "id": "evt-prov-credit-1",
+        "type": "virtual_account.credited",
+        "data": {
+            "transaction": {
+                "id": "tx-prov-1", "reference": "prov-ref-1", "status": "Succeeded",
+                "amount": 500000, "amountPaid": 500000, "currency": "NGN",
+            },
+            "virtualAccount": {"reference": "psva_prov_1", "status": "Active"},
+        },
+    }
+    raw = _json.dumps(payload).encode()
+    res = client.post(
+        "/api/v1/webhooks/payments/hepaid",
+        content=raw,
+        headers=_hepaid_headers("whsec_test", raw),
+    )
+    assert res.status_code == 200
+    with Session(factory.kw["bind"]) as db:
+        va = db.scalar(select(HePaidVirtualAccount).where(
+            HePaidVirtualAccount.provider_reference == "psva_prov_1"
+        ))
+        assert va.status == "active"
+        event = db.scalar(select(IncomeEvent).where(IncomeEvent.external_reference == "prov-ref-1"))
+        assert event is not None and event.amount_minor == 500000
+
+
+def test_scheduler_isolates_invalid_timezone_user(env):
+    client, factory, _ = env
+    bad_user = _user(factory, email="badtz@example.com")
+    good_user, good_headers = _headers(factory, email="goodtz@example.com")
+
+    wallet = client.post("/api/v1/wallets", headers=good_headers, json={"name": "Savings"}).json()
+    rule = client.post(
+        "/api/v1/split-rules",
+        headers=good_headers,
+        json={
+            "name": "Save",
+            "destination_type": "wallet",
+            "destination_id": wallet["id"],
+            "allocation_type": "percentage",
+            "percentage_basis_points": 5000,
+        },
+    )
+    assert rule.status_code == 201
+    client.post(
+        "/api/v1/income-events/simulate",
+        headers=good_headers,
+        json={"amount_minor": 100_000, "pay_cycle_key": "2026-01"},
+    )
+    with Session(factory.kw["bind"]) as db:
+        db_bad = db.get(User, bad_user.id)
+        db_bad.timezone = "Invalid/Broken_Zone"
+        db_bad.automation_mode = "automatic"
+        db_good = db.get(User, good_user.id)
+        db_good.automation_mode = "automatic"
+        db.commit()
+
+        summary = scheduler_service.run_tick(
+            db, now=datetime(2026, 1, 25, 10, 0, tzinfo=timezone.utc)
+        )
+        assert len(summary["failed"]) == 1
+        assert len(summary["executed"]) == 1
+
+
+def test_dashboard_summary_pairs_new_income_with_preview_not_stale_execution(env):
+    client, factory, _ = env
+    _, headers = _headers(factory, email="dash@example.com")
+    wallet = client.post("/api/v1/wallets", headers=headers, json={"name": "Savings"}).json()
+    rule = client.post(
+        "/api/v1/split-rules",
+        headers=headers,
+        json={
+            "name": "Save 50%",
+            "destination_type": "wallet",
+            "destination_id": wallet["id"],
+            "allocation_type": "percentage",
+            "percentage_basis_points": 5000,
+        },
+    )
+    assert rule.status_code == 201
+    ev1 = client.post(
+        "/api/v1/income-events/simulate",
+        headers=headers,
+        json={"amount_minor": 100_000, "pay_cycle_key": "2026-01"},
+    ).json()
+    client.post(
+        "/api/v1/executions",
+        headers={**headers, "Idempotency-Key": "dash-exec-1"},
+        json={"income_event_id": ev1["id"]},
+    )
+    # Record a newer pay-cycle income event that has NOT been split yet.
+    client.post(
+        "/api/v1/income-events/simulate",
+        headers=headers,
+        json={"amount_minor": 200_000, "pay_cycle_key": "2026-02"},
+    )
+    summary = client.get("/api/v1/dashboard/summary", headers=headers).json()
+    assert summary["salary"]["amount_minor"] == 200_000
+    assert summary["total_allocated_minor"] == 100_000
+    assert summary["allocation_breakdown"][0]["amount_minor"] == 100_000
+
+
+def test_notifications_only_email_verified_users(env, monkeypatch):
+    from app.services import notifications_service
+
+    client, factory, _ = env
+    sent = []
+    monkeypatch.setattr(notifications_service, "send_email", lambda to, s, t: sent.append((to, s, t)))
+    unverified = _user(factory, email="unverified@example.com")
+    verified = _user(factory, email="verified@example.com")
+
+    with Session(factory.kw["bind"]) as db:
+        u1 = db.get(User, unverified.id)
+        u1.email_verified_at = None
+        u2 = db.get(User, verified.id)
+        u2.email_verified_at = datetime.now(timezone.utc)
+        db.commit()
+
+        notifications_service.notify(
+            db, u1, type="test", title="Hi", body="Body",
+            email_subject="Subj1", email_text="Text1",
+        )
+        notifications_service.notify(
+            db, u2, type="test", title="Hi", body="Body",
+            email_subject="Subj2", email_text="Text2",
+        )
+        db.commit()
+
+    assert [m[0] for m in sent] == ["verified@example.com"]
+

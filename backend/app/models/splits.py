@@ -84,6 +84,9 @@ class SplitExecution(Base):
         UniqueConstraint(
             "user_id", "pay_cycle_key", name="split_executions_user_cycle_key"
         ),
+        UniqueConstraint(
+            "user_id", "idempotency_key", name="split_executions_user_idempotency_key"
+        ),
         Index("split_executions_user_created_idx", "user_id", text("created_at DESC")),
     )
 
@@ -95,7 +98,7 @@ class SplitExecution(Base):
         Uuid, ForeignKey("income_events.id", ondelete="RESTRICT"), nullable=False
     )
     pay_cycle_key: Mapped[str] = mapped_column(Text, nullable=False)
-    idempotency_key: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    idempotency_key: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(Text, nullable=False, default="draft")
     total_income_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
     total_allocated_minor: Mapped[int] = mapped_column(

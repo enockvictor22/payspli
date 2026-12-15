@@ -130,7 +130,11 @@ def test_login_refresh_rotation_and_logout(env):
     stale_client.cookies.set("refresh_token", first_refresh)
     assert stale_client.post("/api/v1/auth/refresh").status_code == 401
 
-    assert client.post("/api/v1/auth/logout").status_code == 204
+    logout_response = client.post("/api/v1/auth/logout")
+    assert logout_response.status_code == 204
+    set_cookie = logout_response.headers.get("set-cookie", "")
+    assert "refresh_token=" in set_cookie and "Max-Age=0" in set_cookie
+    assert not client.cookies.get("refresh_token")
     assert client.post("/api/v1/auth/refresh").status_code == 401
 
 
@@ -186,6 +190,13 @@ def test_password_reset_requires_verified_email_and_revokes_sessions(env):
     )
     assert reset.status_code == 204
 
+    # Password-reset tokens are single-use: replaying the same token fails.
+    replay_reset = client.post(
+        "/api/v1/auth/password/reset",
+        json={"token": reset_token, "new_password": "attacker-password-1"},
+    )
+    assert replay_reset.status_code == 400
+
     # Old refresh session revoked; old password dead; new password works.
     assert client.post("/api/v1/auth/refresh").status_code == 401
     old_login = client.post(
@@ -228,3 +239,45 @@ def test_unauthenticated_me_is_401_with_error_envelope(env):
     body = response.json()
     assert body["error"]["code"] == "UNAUTHORIZED"
     assert body["error"]["request_id"].startswith("req_")
+
+
+def test_profile_patch_rejects_invalid_timezone(env):
+    client, sent, _ = env
+    _register(client)
+    client.post("/api/v1/auth/email/verify", json={"token": _token_from(sent[0])})
+    login = client.post(
+        "/api/v1/auth/login", json={"email": "ada@example.com", "password": "correct-horse-1"}
+    )
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    bad = client.patch(
+        "/api/v1/users/me", headers=headers, json={"timezone": "Not/A_Real_Zone"}
+    )
+    assert bad.status_code == 400
+    assert bad.json()["error"]["code"] == "VALIDATION_ERROR"
+
+
+def test_production_secret_validation():
+    from app.config import Settings
+
+    weak_jwt = Settings(
+        environment="production",
+        jwt_secret_key="change-me-to-a-long-random-secret",
+        payout_encryption_key="x" * 40,
+    )
+    with pytest.raises(RuntimeError, match="JWT_SECRET_KEY"):
+        weak_jwt.validate_production_secrets()
+
+    weak_enc = Settings(
+        environment="production",
+        jwt_secret_key="y" * 40,
+        payout_encryption_key="short",
+    )
+    with pytest.raises(RuntimeError, match="PAYOUT_ENCRYPTION_KEY"):
+        weak_enc.validate_production_secrets()
+
+    strong = Settings(
+        environment="production",
+        jwt_secret_key="a" * 40,
+        payout_encryption_key="b" * 40,
+    )
+    strong.validate_production_secrets()

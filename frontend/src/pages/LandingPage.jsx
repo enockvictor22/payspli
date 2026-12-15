@@ -14,18 +14,21 @@ function PlayIcon() {
 }
 
 export default function LandingPage() {
-  const { login } = useAuth();
+  const { login, verifyOtp } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const [downloadMessage, setDownloadMessage] = useState("");
   const searchParams = new URLSearchParams(window.location.search);
-  const initialPreview = searchParams.get("preview");
+  const initialPreview = import.meta.env.DEV ? searchParams.get("preview") : null;
   const routeMode = location.pathname === "/register" ? "register" : location.pathname === "/login" ? "login" : null;
   const initialMode = routeMode || (["register", "verify", "welcome"].includes(initialPreview) ? initialPreview : "login");
   const [modalMode, setModalMode] = useState(initialMode);
   const [loginOpen, setLoginOpen] = useState(Boolean(routeMode) || ["login", "register", "verify", "welcome"].includes(initialPreview));
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [otpSent, setOtpSent] = useState(false);
+  const [otpCode, setOtpCode] = useState("");
+  const [otpNotice, setOtpNotice] = useState("");
   const [registerFirstName, setRegisterFirstName] = useState(() => searchParams.get("full_name")?.split(" ")[0] || "");
   const [registerLastName, setRegisterLastName] = useState(() => searchParams.get("full_name")?.split(" ").slice(1).join(" ") || "");
   const [registerContact, setRegisterContact] = useState(() => searchParams.get("email") || "");
@@ -68,16 +71,53 @@ export default function LandingPage() {
       setBusy(false);
     }
   }
+  async function onRequestOtp(event) {
+    event.preventDefault();
+    setBusy(true);
+    setLoginError(null);
+    setOtpNotice("");
+    try {
+      await authApi.requestOtp(email.trim());
+      setOtpSent(true);
+      setOtpNotice("If an account matches that email, a 6-digit sign-in code is on its way.");
+    } catch (err) {
+      setLoginError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function onVerifyOtpSubmit(event) {
+    event.preventDefault();
+    setBusy(true);
+    setLoginError(null);
+    try {
+      await verifyOtp(email.trim(), otpCode.trim());
+      setLoginOpen(false);
+      setOtpSent(false);
+      setOtpCode("");
+      navigate("/dashboard");
+    } catch (err) {
+      setLoginError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
   function closeLogin() {
     setLoginOpen(false);
     setLoginError(null);
     setRegisterError(null);
+    setOtpSent(false);
+    setOtpCode("");
+    setOtpNotice("");
     if (location.pathname === "/login" || location.pathname === "/register") navigate("/", { replace: true });
   }
   function openAuthModal(mode) {
     setModalMode(mode);
     setLoginError(null);
     setRegisterError(null);
+    setOtpSent(false);
+    setOtpCode("");
+    setOtpNotice("");
     setLoginOpen(true);
     if (location.pathname === "/login" || location.pathname === "/register") navigate(mode === "register" ? "/register" : "/login", { replace: true });
   }
@@ -189,10 +229,29 @@ export default function LandingPage() {
             ) : (
               <>
                 <div className="login-modal-brand" aria-hidden="true"><BrandLogo size="modal" tone="dark"/></div>
-                <h2 id="login-title">{modalMode === "register" ? "Create an account" : modalMode === "register-password" ? "Create a password" : modalMode === "registered" ? "Check your inbox" : modalMode === "verify" ? "Please check your email" : "Welcome back!"}</h2>
-                <p className="login-modal-subtitle">{modalMode === "register" ? "Enter your details to get started" : modalMode === "register-password" ? `Choose a password for ${registerContact}` : modalMode === "registered" ? `We sent a verification link to ${registerContact}` : modalMode === "verify" ? `We've sent a code to ${verificationEmail}` : "Please enter your details, to log in to your account"}</p>
+                <h2 id="login-title">{modalMode === "register" ? "Create an account" : modalMode === "register-password" ? "Create a password" : modalMode === "registered" ? "Check your inbox" : modalMode === "verify" ? "Please check your email" : modalMode === "otp" ? "Sign in with a one-time code" : "Welcome back!"}</h2>
+                <p className="login-modal-subtitle">{modalMode === "register" ? "Enter your details to get started" : modalMode === "register-password" ? `Choose a password for ${registerContact}` : modalMode === "registered" ? `We sent a verification link to ${registerContact}` : modalMode === "verify" ? `We've sent a code to ${verificationEmail}` : modalMode === "otp" ? (otpSent ? `Enter the 6-digit code sent to ${email}` : "Enter your email and we’ll send you a 6-digit sign-in code") : "Please enter your details, to log in to your account"}</p>
                 {modalMode === "registered" ? (
                   <div className="register-success" role="status"><div className="register-success-icon"><Check/></div><p>Open the link in that email to verify your address. Then sign in and visit your Dashboard to request a HePaid salary account. We’ll ask for your BVN or NIN and explicit consent before provisioning it.</p><button className="login-confirm" type="button" onClick={() => openAuthModal("login")}>Back to sign in</button></div>
+                ) : modalMode === "otp" ? (
+                  <form className="login-modal-form" onSubmit={otpSent ? onVerifyOtpSubmit : onRequestOtp}>
+                    <ErrorBox error={loginError} />
+                    {otpNotice ? <p className="verify-notice" role="status">{otpNotice}</p> : null}
+                    <label className="login-field">
+                      <span>Email</span>
+                      <input type="email" autoComplete="email" placeholder="Enter your email" value={email} onChange={(event) => setEmail(event.target.value)} required disabled={otpSent} />
+                    </label>
+                    {otpSent ? (
+                      <label className="login-field">
+                        <span>6-digit code</span>
+                        <input type="text" inputMode="numeric" autoComplete="one-time-code" maxLength={6} pattern="\d{6}" placeholder="123456" value={otpCode} onChange={(event) => setOtpCode(event.target.value.replace(/\D/g, "").slice(0, 6))} required />
+                      </label>
+                    ) : null}
+                    <div className="login-modal-divider" />
+                    <button className="login-confirm" type="submit" disabled={busy}>
+                      {busy ? (otpSent ? "Verifying…" : "Sending code…") : otpSent ? "Verify & sign in" : "Send sign-in code"}
+                    </button>
+                  </form>
                 ) : modalMode === "verify" ? (
                   <form className="verify-content" onSubmit={onVerifyEmail}>
                     <div className="verify-code-row" aria-label="Six-digit verification code">
@@ -232,7 +291,7 @@ export default function LandingPage() {
                     <button className="login-confirm" type="submit" disabled={busy}>{modalMode === "register" ? "Confirm" : busy ? "Signing in…" : "Confirm"}</button>
                   </form>
                 )}
-                {modalMode === "register-password" ? <p className="login-modal-footer"><button type="button" className="login-modal-switch" onClick={() => {setModalMode("register");setRegisterError(null);}}>← Back to your details</button></p> : ["login","register"].includes(modalMode) ? <p className="login-modal-footer">{modalMode === "register" ? <>Already have an account? <button type="button" className="login-modal-switch" onClick={() => openAuthModal("login")}>Sign in</button></> : <>Don’t have an account? <button type="button" className="login-modal-switch" onClick={() => openAuthModal("register")}>Create One</button></>}</p> : null}
+                {modalMode === "register-password" ? <p className="login-modal-footer"><button type="button" className="login-modal-switch" onClick={() => {setModalMode("register");setRegisterError(null);}}>← Back to your details</button></p> : modalMode === "otp" ? <p className="login-modal-footer"><button type="button" className="login-modal-switch" onClick={() => openAuthModal("login")}>← Sign in with password instead</button></p> : ["login","register"].includes(modalMode) ? <p className="login-modal-footer">{modalMode === "register" ? <>Already have an account? <button type="button" className="login-modal-switch" onClick={() => openAuthModal("login")}>Sign in</button></> : <><span><button type="button" className="login-modal-switch" onClick={() => openAuthModal("otp")}>Sign in with one-time code</button> · </span>Don’t have an account? <button type="button" className="login-modal-switch" onClick={() => openAuthModal("register")}>Create One</button></>}</p> : null}
               </>
             )}
           </section>

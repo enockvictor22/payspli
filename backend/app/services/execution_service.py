@@ -13,12 +13,14 @@ import logging
 import uuid
 from datetime import timezone
 
-from sqlalchemy import func, select
+import httpx
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.errors import ApiError
 from app.config import get_settings
+from app.integrations.payments.hepaid import HePaidAPIError
 from app.integrations.payments.port import PaymentProvider, PaymentTransferResult
 from app.models import (
     Beneficiary,
@@ -31,6 +33,7 @@ from app.models import (
     SplitRule,
     Transaction,
     User,
+    Wallet,
 )
 from app.security.encryption import decrypt_details
 from app.services import ledger_service
@@ -150,6 +153,21 @@ def _allocation_journal(db: Session, transaction_id: uuid.UUID) -> LedgerJournal
     )
 
 
+def _is_indeterminate_provider_error(exc: Exception) -> bool:
+    """True when the provider may have accepted the transfer despite the error."""
+    if isinstance(exc, HePaidAPIError):
+        if exc.code in {"HEPAID_TIMEOUT", "HEPAID_CONNECTION_ERROR"}:
+            return True
+        return exc.status_code is not None and exc.status_code >= 500
+    return isinstance(exc, (httpx.TimeoutException, httpx.TransportError))
+
+
+def _execution_request_hash(income_event_id: uuid.UUID) -> str:
+    return hashlib.sha256(
+        json.dumps({"income_event_id": str(income_event_id)}, sort_keys=True).encode()
+    ).hexdigest()
+
+
 def _settle_beneficiary_success(
     db: Session,
     *,
@@ -159,17 +177,30 @@ def _settle_beneficiary_success(
     result: PaymentTransferResult,
     user_id: uuid.UUID,
     currency: str,
-) -> None:
+) -> bool:
+    journal = _allocation_journal(db, transaction.id)
+    if journal is not None and journal.status == "reversed":
+        logger.warning(
+            "ignoring_late_success_for_reversed_allocation allocation=%s attempt=%s",
+            allocation.id,
+            attempt.id,
+        )
+        return False
+    if allocation.status == "success" and journal is not None and journal.status == "posted":
+        return True
+
     attempt.status = "success"
-    attempt.provider_reference = result.provider_reference
+    attempt.provider_reference = result.provider_reference or attempt.provider_reference
     attempt.provider_status = result.status
+    attempt.failure_code = None
     allocation.status = "success"
     allocation.actual_amount_minor = allocation.planned_amount_minor
+    allocation.failure_code = None
     transaction.status = "success"
+    transaction.payment_attempt_id = attempt.id
 
     available = ledger_service.ensure_user_available_account(db, user_id, currency)
     payable = ledger_service.ensure_system_account(db, "system:provider_payable", currency)
-    journal = _allocation_journal(db, transaction.id)
     if journal is not None and journal.status == "draft":
         ledger_service.mark_journal_posted(db, journal)
     elif journal is None or journal.status == "void":
@@ -178,14 +209,19 @@ def _settle_beneficiary_success(
             db,
             journal_type="split_allocation",
             entries=[
-                ledger_service.JournalEntrySpec(available.id, "debit", allocation.planned_amount_minor),
-                ledger_service.JournalEntrySpec(payable.id, "credit", allocation.planned_amount_minor),
+                ledger_service.JournalEntrySpec(
+                    available.id, "debit", allocation.planned_amount_minor, currency
+                ),
+                ledger_service.JournalEntrySpec(
+                    payable.id, "credit", allocation.planned_amount_minor, currency
+                ),
             ],
             status="posted",
             execution_id=allocation.execution_id,
             transaction_id=transaction.id,
             idempotency_key=f"alloc:{allocation.id}:posted",
         )
+    return True
 
 
 def _reverse_beneficiary(
@@ -195,8 +231,10 @@ def _reverse_beneficiary(
     transaction: Transaction,
     attempt: PaymentAttempt,
     result: PaymentTransferResult,
-) -> None:
+) -> bool:
     """Compensate a previously settled payout when HePaid reports a reversal."""
+    if attempt.provider_status == "reversed" and allocation.failure_code == "TRANSFER_REVERSED":
+        return True
     attempt.status = "failed"
     attempt.provider_reference = result.provider_reference or attempt.provider_reference
     attempt.provider_status = "reversed"
@@ -204,11 +242,13 @@ def _reverse_beneficiary(
     allocation.status = "failed"
     allocation.failure_code = "TRANSFER_REVERSED"
     transaction.status = "failed"
+    transaction.payment_attempt_id = attempt.id
     journal = _allocation_journal(db, transaction.id)
     if journal is not None and journal.status == "posted":
         ledger_service.reverse_journal(db, journal)
     elif journal is not None and journal.status == "draft":
         ledger_service.void_journal(db, journal)
+    return True
 
 
 def _fail_beneficiary(
@@ -218,7 +258,15 @@ def _fail_beneficiary(
     transaction: Transaction,
     attempt: PaymentAttempt,
     result: PaymentTransferResult,
-) -> None:
+) -> bool:
+    journal = _allocation_journal(db, transaction.id)
+    if allocation.status == "success" or (journal is not None and journal.status == "posted"):
+        logger.warning(
+            "ignoring_failure_for_settled_allocation allocation=%s attempt=%s",
+            allocation.id,
+            attempt.id,
+        )
+        return False
     attempt.status = "failed"
     attempt.provider_reference = result.provider_reference or attempt.provider_reference
     attempt.provider_status = result.status
@@ -226,12 +274,37 @@ def _fail_beneficiary(
     allocation.status = "failed"
     allocation.failure_code = result.failure_code or "PROVIDER_ERROR"
     transaction.status = "failed"
-    journal = _allocation_journal(db, transaction.id)
+    transaction.payment_attempt_id = attempt.id
     if journal is not None and journal.status == "draft":
         ledger_service.void_journal(db, journal)
+    return True
 
 
-def _find_transaction(db: Session, allocation: ExecutionAllocation) -> Transaction | None:
+def _find_transaction(
+    db: Session,
+    allocation: ExecutionAllocation,
+    attempt: PaymentAttempt | None = None,
+) -> Transaction | None:
+    by_allocation = db.scalar(
+        select(Transaction).where(Transaction.execution_allocation_id == allocation.id)
+    )
+    if by_allocation is not None:
+        return by_allocation
+    if attempt is not None:
+        by_attempt = db.scalar(
+            select(Transaction).where(Transaction.payment_attempt_id == attempt.id)
+        )
+        if by_attempt is not None:
+            return by_attempt
+    attempt_ids = select(PaymentAttempt.id).where(
+        PaymentAttempt.execution_allocation_id == allocation.id
+    )
+    by_any_attempt = db.scalar(
+        select(Transaction).where(Transaction.payment_attempt_id.in_(attempt_ids))
+    )
+    if by_any_attempt is not None:
+        return by_any_attempt
+    # Legacy fallback for rows created before execution_allocation_id existed.
     rule = db.get(SplitRule, allocation.split_rule_id) if allocation.split_rule_id else None
     return db.scalar(
         select(Transaction).where(
@@ -253,25 +326,28 @@ def apply_payment_result(
     execution = db.get(SplitExecution, allocation.execution_id) if allocation else None
     if allocation is None or execution is None:
         return False
-    transaction = _find_transaction(db, allocation)
+    transaction = _find_transaction(db, allocation, attempt)
     if transaction is None:
         return False
+    applied = True
     if result.status == "success":
-        _settle_beneficiary_success(
+        applied = _settle_beneficiary_success(
             db, allocation=allocation, transaction=transaction, attempt=attempt,
             result=result, user_id=execution.user_id, currency=execution.currency,
         )
     elif result.status == "reversed":
-        _reverse_beneficiary(
+        applied = _reverse_beneficiary(
             db, allocation=allocation, transaction=transaction, attempt=attempt, result=result
         )
     elif result.status == "failed":
-        _fail_beneficiary(
+        applied = _fail_beneficiary(
             db, allocation=allocation, transaction=transaction, attempt=attempt, result=result
         )
     else:
         attempt.provider_status = result.status
         attempt.provider_reference = result.provider_reference or attempt.provider_reference
+    if not applied:
+        return False
     statuses = [
         a.status for a in db.scalars(
             select(ExecutionAllocation).where(ExecutionAllocation.execution_id == execution.id)
@@ -326,6 +402,7 @@ def execute_split(
     provider: PaymentProvider | None = None,
 ) -> tuple[SplitExecution, bool]:
     """Run (or replay) one income event's split. Returns (execution, replayed)."""
+    request_hash = _execution_request_hash(income_event_id)
     existing = db.scalar(
         select(SplitExecution).where(
             SplitExecution.user_id == user.id,
@@ -333,6 +410,12 @@ def execute_split(
         )
     )
     if existing is not None:
+        if existing.income_event_id != income_event_id:
+            raise ApiError(
+                409,
+                "VALIDATION_ERROR",
+                "Idempotency-Key was already used for a different income event.",
+            )
         return existing, True
 
     event = db.scalar(
@@ -366,6 +449,31 @@ def execute_split(
             )
 
     rules_by_id = {str(r.id): r for r in rules}
+    wallets_by_id: dict[uuid.UUID, Wallet] = {}
+    for planned in plan.allocations:
+        rule = rules_by_id[planned.rule_id]
+        if rule.destination_type == "wallet":
+            wallet = db.get(Wallet, rule.destination_id)
+            if wallet is None or wallet.user_id != user.id or wallet.status != "active":
+                raise ApiError(
+                    422,
+                    "VALIDATION_ERROR",
+                    f"Destination wallet for rule '{planned.label}' is inactive or missing.",
+                )
+            wallets_by_id[wallet.id] = wallet
+        else:
+            beneficiary = db.get(Beneficiary, rule.destination_id)
+            if (
+                beneficiary is None
+                or beneficiary.user_id != user.id
+                or beneficiary.status != "active"
+            ):
+                raise ApiError(
+                    422,
+                    "VALIDATION_ERROR",
+                    f"Destination beneficiary for rule '{planned.label}' is inactive or missing.",
+                )
+
     beneficiary_total = sum(
         a.amount_minor for a in plan.allocations
         if rules_by_id[a.rule_id].destination_type == "beneficiary"
@@ -386,6 +494,16 @@ def execute_split(
             raise ApiError(422, "TIER_LIMIT_EXCEEDED", "Planned disbursements exceed your verification-tier limit.")
         if provider is None:
             raise ApiError(502, "PROVIDER_ERROR", "Payment provider is not configured.")
+
+    available = ledger_service.ensure_user_available_account(db, user.id, event.currency)
+    posted_available = ledger_service.get_posted_balance(db, available.id, event.currency)
+    pending_outgoing = ledger_service.get_pending_outgoing(db, user.id, event.currency)
+    if plan.total_allocated_minor > posted_available - pending_outgoing:
+        raise ApiError(
+            422,
+            "INSUFFICIENT_FUNDS",
+            "Available funds are below the planned allocations.",
+        )
 
     if db.scalar(
         select(SplitExecution).where(
@@ -409,12 +527,6 @@ def execute_split(
     db.add(execution)
     db.flush()
 
-    request_hash = hashlib.sha256(
-        json.dumps(
-            {"income_event_id": str(event.id), "key": idempotency_key},
-            sort_keys=True,
-        ).encode()
-    ).hexdigest()
     db.add(
         IdempotencyRecord(
             user_id=user.id,
@@ -425,21 +537,9 @@ def execute_split(
     )
 
     pending_provider_calls: list[tuple[ExecutionAllocation, Transaction, PaymentAttempt]] = []
-    available = ledger_service.ensure_user_available_account(db, user.id, event.currency)
 
     for planned in plan.allocations:
         rule = rules_by_id[planned.rule_id]
-        transaction = Transaction(
-            user_id=user.id,
-            execution_id=execution.id,
-            type="split_allocation",
-            amount_minor=planned.amount_minor,
-            currency=event.currency,
-            status="pending",
-            description=planned.label,
-        )
-        db.add(transaction)
-        db.flush()
         allocation = ExecutionAllocation(
             execution_id=execution.id,
             split_rule_id=rule.id,
@@ -450,11 +550,27 @@ def execute_split(
         )
         db.add(allocation)
         db.flush()
+        transaction = Transaction(
+            user_id=user.id,
+            execution_id=execution.id,
+            execution_allocation_id=allocation.id,
+            type="split_allocation",
+            amount_minor=planned.amount_minor,
+            currency=event.currency,
+            status="pending",
+            description=planned.label,
+        )
+        db.add(transaction)
+        db.flush()
+
+        if planned.amount_minor == 0:
+            allocation.status = "success"
+            allocation.actual_amount_minor = 0
+            transaction.status = "success"
+            continue
 
         if rule.destination_type == "wallet":
-            from app.models import Wallet
-
-            wallet = db.get(Wallet, rule.destination_id)
+            wallet = wallets_by_id[rule.destination_id]
             wallet_account = ledger_service.ensure_wallet_account(db, wallet)
             ledger_service.post_journal(
                 db,
@@ -495,6 +611,7 @@ def execute_split(
             )
             db.add(attempt)
             db.flush()
+            transaction.payment_attempt_id = attempt.id
             pending_provider_calls.append((allocation, transaction, attempt))
 
     audit(
@@ -505,6 +622,20 @@ def execute_split(
         db.commit()
     except IntegrityError:
         db.rollback()
+        replayed = db.scalar(
+            select(SplitExecution).where(
+                SplitExecution.user_id == user.id,
+                SplitExecution.idempotency_key == idempotency_key,
+            )
+        )
+        if replayed is not None:
+            if replayed.income_event_id != income_event_id:
+                raise ApiError(
+                    409,
+                    "VALIDATION_ERROR",
+                    "Idempotency-Key was already used for a different income event.",
+                )
+            return replayed, True
         raise ApiError(409, "DUPLICATE_EXECUTION", "This pay cycle has already been executed.")
 
     # Provider submission happens after commit; every attempt is persisted first.
@@ -516,9 +647,16 @@ def execute_split(
                 amount_minor=allocation.planned_amount_minor,
                 currency=execution.currency,
             )
-        except Exception:
+        except Exception as exc:
             logger.exception("provider_transfer_failed allocation=%s", allocation.id)
-            result = PaymentTransferResult(status="failed", failure_code="PROVIDER_ERROR")
+            if _is_indeterminate_provider_error(exc):
+                result = PaymentTransferResult(
+                    status="pending",
+                    provider_reference=attempt.provider_reference,
+                    failure_code=getattr(exc, "code", "PROVIDER_TIMEOUT"),
+                )
+            else:
+                result = PaymentTransferResult(status="failed", failure_code="PROVIDER_ERROR")
         if result.status == "success":
             _settle_beneficiary_success(
                 db, allocation=allocation, transaction=transaction, attempt=attempt,
@@ -556,14 +694,26 @@ def retry_failed_allocations(
     *,
     execution_id: uuid.UUID,
     provider: PaymentProvider | None,
+    idempotency_key: str | None = None,
 ) -> SplitExecution:
+    scoped_retry_key = f"retry:{execution_id}:{idempotency_key}" if idempotency_key else None
     execution = db.scalar(
-        select(SplitExecution).where(
-            SplitExecution.id == execution_id, SplitExecution.user_id == user.id
-        )
+        select(SplitExecution)
+        .where(SplitExecution.id == execution_id, SplitExecution.user_id == user.id)
+        .with_for_update()
     )
     if execution is None:
         raise ApiError(404, "NOT_FOUND", "Execution not found.")
+    if scoped_retry_key is not None:
+        seen = db.scalar(
+            select(IdempotencyRecord).where(
+                IdempotencyRecord.user_id == user.id,
+                IdempotencyRecord.idempotency_key == scoped_retry_key,
+            )
+        )
+        if seen is not None:
+            return execution
+
     failed = db.scalars(
         select(ExecutionAllocation).where(
             ExecutionAllocation.execution_id == execution.id,
@@ -575,23 +725,38 @@ def retry_failed_allocations(
         raise ApiError(502, "PROVIDER_ERROR", "Payment provider is not configured.")
 
     for allocation in failed:
-        transaction = _find_transaction(db, allocation)
         last_attempt = db.scalar(
             select(PaymentAttempt)
             .where(PaymentAttempt.execution_allocation_id == allocation.id)
             .order_by(PaymentAttempt.attempt_number.desc())
             .limit(1)
         )
+        transaction = _find_transaction(db, allocation, last_attempt)
         result: PaymentTransferResult | None = None
         retry_same_attempt = False
+        attempt: PaymentAttempt | None = None
         if last_attempt is not None and last_attempt.provider_reference:
             checked = provider.get_transaction_status(last_attempt.provider_reference)  # type: ignore[union-attr]
             if checked.status == "success":
-                result = checked  # already paid at provider: settle, do not resubmit
+                # Already paid at provider: settle existing attempt without creating a duplicate.
+                attempt = last_attempt
+                result = checked
+                retry_same_attempt = True
             elif checked.status == "pending":
-                continue  # still in flight at provider; leave for reconciliation
+                # Still in flight at provider; restore pending state and leave for reconciliation.
+                last_attempt.status = "pending"
+                last_attempt.provider_status = "pending"
+                last_attempt.failure_code = None
+                allocation.status = "pending"
+                allocation.failure_code = None
+                if transaction is not None:
+                    transaction.status = "pending"
+                continue
             elif checked.status == "reversed":
-                result = checked  # reversal is terminal; do not submit another payout
+                # Reversal is terminal; record against the existing attempt without resubmitting.
+                attempt = last_attempt
+                result = checked
+                retry_same_attempt = True
             elif checked.status == "not_found":
                 # Safe replay: reuse this attempt's exact reference/idempotency key.
                 attempt = last_attempt
@@ -617,6 +782,9 @@ def retry_failed_allocations(
             )
             db.add(attempt)
             db.flush()
+            if transaction is not None:
+                transaction.payment_attempt_id = attempt.id
+        assert attempt is not None
         if result is None:
             try:
                 result = _submit_provider_transfer(
@@ -624,9 +792,16 @@ def retry_failed_allocations(
                     amount_minor=allocation.planned_amount_minor,
                     currency=execution.currency,
                 )
-            except Exception:
+            except Exception as exc:
                 logger.exception("provider_retry_failed allocation=%s", allocation.id)
-                result = PaymentTransferResult(status="failed", failure_code="PROVIDER_ERROR")
+                if _is_indeterminate_provider_error(exc):
+                    result = PaymentTransferResult(
+                        status="pending",
+                        provider_reference=attempt.provider_reference,
+                        failure_code=getattr(exc, "code", "PROVIDER_TIMEOUT"),
+                    )
+                else:
+                    result = PaymentTransferResult(status="failed", failure_code="PROVIDER_ERROR")
         if transaction is None:
             continue
         if result.status == "success":
@@ -639,9 +814,13 @@ def retry_failed_allocations(
                 db, allocation=allocation, transaction=transaction, attempt=attempt, result=result
             )
         elif result.status in {"pending", "not_found"}:
+            attempt.status = "pending"
             attempt.provider_status = result.status
             attempt.failure_code = result.failure_code
             attempt.provider_reference = result.provider_reference or attempt.provider_reference
+            allocation.status = "pending"
+            allocation.failure_code = None
+            transaction.status = "pending"
         else:
             _fail_beneficiary(
                 db, allocation=allocation, transaction=transaction, attempt=attempt, result=result
@@ -653,6 +832,15 @@ def retry_failed_allocations(
         ).all()
     ]
     execution.status = _aggregate(statuses)
+    if scoped_retry_key is not None:
+        db.add(
+            IdempotencyRecord(
+                user_id=user.id,
+                idempotency_key=scoped_retry_key,
+                request_hash=hashlib.sha256(str(execution.id).encode()).hexdigest(),
+                response_reference=str(execution.id),
+            )
+        )
     audit(db, "execution.retry", user_id=user.id, entity_type="execution", entity_id=execution.id)
     db.commit()
     _notify_outcome(db, user, execution)
