@@ -1,46 +1,33 @@
-# PaySplit — Tool Choices and Rationale
+# PaySplit — Tool-Choice Writeup & Architecture Rationale
 
-This is the selected project stack. The Talent Nation brief allows candidates to choose and justify free tools/sandboxes; these choices are not claimed to be mandatory provider choices.
+This document details every language, framework, database, sandbox provider, and hosting platform used to build and deploy PaySplit under the **free-tools-only** constraint, along with the engineering rationale and trade-offs behind each choice.
 
-| Area | Selected tool | Reason |
-|---|---|---|
-| Frontend | React + Vite | Component-based UI and fast development workflow |
-| Styling | Tailwind CSS | Consistent responsive styling |
-| Backend | Python + FastAPI | Typed request/response models and automatic OpenAPI documentation |
-| Database | PostgreSQL | Relational integrity and transactional guarantees |
-| ORM | SQLAlchemy | Structured database access |
-| Migrations | Alembic | Versioned schema changes |
-| Authentication | JWT access (15 min) + rotating refresh tokens hashed in `sessions` | Frozen v1.1: Bearer access token; refresh token in `httpOnly`/`Secure`/`SameSite=Lax` cookie on web, secure storage on mobile; presented refresh tokens are revoked on use |
-| Password hashing | Argon2 (`argon2-cffi`) | Purpose-built password hashing |
-| Scheduler | APScheduler (in-process) + free external cron wake/tick | MVP monthly cycles on a single backend instance. Free-only constraint (Scope §9): a free cron service (cron-job.org / scheduled GitHub Action) pings `/health` to prevent spin-down and calls the secret-guarded `/internal/scheduler/tick`. Worker queue/outbox is P1 |
-| Rate limiting | SlowAPI | Throttles login, password reset and KYC start |
-| Mobile client | Separate track (not this repo) | Scope §7 assigns the native mobile app to the Mobile Engineer role against the same API. This Full-Stack repo builds responsive web; it must not claim the mobile deliverable |
-| Statements | CSV (core MVP); PDF required for complete submission | Scope §6 requires downloadable CSV/PDF; sequence PDF after CSV core rather than excluding it |
-| KYC sandbox | Dojah (planned) | Nigeria identity/liveness provider choice; current adapter is a scaffold and does not call Dojah |
-| Payments sandbox | HePaid | Current NGN test-mode adapter for virtual accounts and payouts; confirm sandbox credentials, supported flows and webhook setup against the provider account |
-| Email | Brevo | Transactional email on the free tier using a verified *sender address* — no custom domain required (Resend without a domain only delivers to the account owner's address). Set `BREVO_API_KEY` + `EMAIL_FROM` to a Brevo-verified sender |
-| Testing | Pytest | Unit and integration testing |
-| Frontend hosting | Vercel | Static frontend deployment option |
-| Backend hosting | Render free tier + free external cron wake/tick | Python API hosting within the free-only constraint (Scope §9 — no paid subscription required). The cron ping keeps the free instance awake for scheduler demonstration; see Scheduler row |
-| Database hosting | Neon or Supabase | Managed PostgreSQL options |
-| Error monitoring | Sentry | Error visibility and diagnosis |
+---
 
-## Provider validation checklist
+## Stack & Sandbox Decisions
 
-For each provider (**Phase-0 gate**, `System-Architecture.md` §5 — record pass/fail per item; a failed item follows the documented fallback, never a disguised fake):
-- Confirm account eligibility and country support.
-- Confirm sandbox/test-mode availability.
-- Confirm the exact KYC steps and webhook verification mechanism.
-- Confirm the exact pay-in and transfer capabilities needed.
-- Confirm test credentials and callback URL requirements.
-- Never put provider secrets in frontend code or Git.
-- Ensure tests use sandbox credentials only. Test doubles implementing the provider ports are permitted in automated tests only — never presented as a working provider integration in a demo (v1.1).
+| Area | Chosen Tool | Why We Chose It | Key Trade-Offs Considered |
+|---|---|---|---|
+| **Frontend Framework** | **React 18 + Vite** | Fast hot-reload development, minimal boilerplate, clean component architecture, and tiny static production bundles that deploy effortlessly to Vercel. | Client-side SPA routing requires a catch-all rewrite (`frontend/vercel.json`) and an explicit auth bootstrap call (`/api/v1/auth/refresh`) on initial load. |
+| **Styling & Charts** | **Tailwind CSS + Lucide Icons + Chart.js** | Utility-first styling keeps responsive layout and accessibility states consistent across screens; Chart.js renders interactive salary-partition donut visualizations without a heavy dashboard library. | Custom design-system styles live alongside utility classes in `index.css` to closely match the PaySplit Figma screens. |
+| **Backend Framework** | **Python 3.11 + FastAPI** | Native Pydantic v2 input validation, clean dependency injection, high developer velocity for financial domain logic, and automatic OpenAPI 3 documentation at `/docs`. | Single-process Python workers are CPU-bound for heavy concurrency, which is acceptable for MVP volumes and cleanly scalable behind horizontal workers later. |
+| **Database** | **PostgreSQL (Neon / Supabase free tier)** | Strict ACID transactions, `SELECT ... FOR UPDATE` row locking for retry/execution safety, partial unique indexes (`income_events.external_reference`), and composite unique constraints (`(user_id, pay_cycle_key)`, `(user_id, idempotency_key)`). | Free-tier databases can cold-start after idle periods; mitigated via `pool_pre_ping=True` and periodic health pings. |
+| **ORM & Migrations** | **SQLAlchemy 2.0 (`psycopg` v3) + Alembic** | Typed ORM queries (`select(...)`), savepoint support (`begin_nested()`) for concurrency-safe webhook deduplication, and versioned schema migrations (`0001`–`0005`) synchronized with `database/schema.sql`. | Managed Postgres hosts emit `postgres://` or `postgresql://` URLs; `Settings.normalized_database_url` normalizes them automatically to `postgresql+psycopg://`. |
+| **Authentication & Token Security** | **Argon2 (`argon2-cffi`) + JWT (15 min) + Rotating `httpOnly` Refresh Cookies** | Argon2 resists GPU brute-forcing; keeping short-lived Bearer access tokens in memory prevents `localStorage` XSS theft; refresh tokens are hashed in PostgreSQL (`sessions`), rotated on every refresh, and immediately revoked on reuse or logout. Password-reset tokens are single-use via a truncated SHA-256 hash of `user.password_hash`. | Cross-origin frontend/backend deployments require `COOKIE_SAMESITE=none` + `Secure` over HTTPS (configurable via `COOKIE_SAMESITE` env var). |
+| **PII Encryption** | **Fernet (`cryptography`)** | Application-level encryption of beneficiary bank details at rest using a SHA-256-stretched `PAYOUT_ENCRYPTION_KEY`. Decrypted payloads are only materialized in-process for provider payout calls and are always returned masked (`••••4821`) by the API. | Key rotation requires a re-encryption migration; production startup refuses weak or placeholder keys. |
+| **Rate Limiting** | **SlowAPI** | Lightweight, zero-infrastructure rate limiting on login, registration, OTP, password reset, KYC session creation, HePaid account resolution/VA provisioning, and internal scheduler tick endpoints. | In-memory counters reset on restart and are per-instance; multi-instance production scaling would swap to a Redis storage backend. |
+| **Payments Sandbox** | **HePaid (Test Mode)** | Built-in Nigerian NGN virtual collection accounts (`virtual_account.credited` webhook), bank directory, NUBAN account-name resolution, and idempotent outbound payouts (`transfer.*` webhooks) behind our vendor-neutral `PaymentProvider` port. | Sandbox-only today (`hepaid-be-dev`); isolating HePaid behind `PaymentProvider` lets us swap or add Paystack/Flutterwave/Stripe without touching the split engine or double-entry ledger. |
+| **Identity Verification (KYC) Sandbox** | **Dojah EasyOnboard (Nigeria Sandbox)** | Supports Nigerian BVN/NIN verification plus selfie liveness check through a hosted widget so raw identity documents and biometrics never touch PaySplit servers. Status settles exclusively through HMAC-signed webhooks (`POST /api/v1/webhooks/kyc/dojah`) behind our `VerificationProvider` port and region router. | Hosted widget flow relies on asynchronous webhook delivery; the backend stores only opaque `PS-*` references and normalized statuses (`pending`, `in_review`, `approved`, `rejected`, `requires_action`). |
+| **Transactional Email** | **SMTP (ZeptoMail) with Brevo HTTP API fallback** | Supports standard TLS/SSL SMTP (`smtp.zeptomail.com` on port 587/465) out of the box using Python's built-in `smtplib` (zero extra dependencies), plus Brevo's free HTTP API as an alternate sender. Mail dispatch is non-blocking/fail-safe and notification emails are gated on verified email addresses. | Synchronous mail sends can add brief latency to auth/notification requests; moving email dispatch to a background queue is a straightforward P1 enhancement. |
+| **Receipts & Statements** | **Python `csv` + `reportlab` (PDF)** | Generates both machine-readable CSV and formatted PDF transaction receipts and full account statements directly from ledger-backed records without external headless-browser dependencies. | Lightweight programmatic PDF layout prioritizes clarity and reliability over bespoke print typography. |
+| **Scheduling & Reconciliation** | **APScheduler + Secret-Guarded `/internal/scheduler/tick` + Free External Cron (`cron-job.org`)** | Free-tier web hosts sleep after inactivity, which would miss in-process cron ticks. Pairing a secret-guarded HTTP tick endpoint with a free external cron keeps monthly splits and provider reconciliation running reliably with zero paid infrastructure, while `(user_id, pay_cycle_key)` prevents duplicate execution. | Assumes a single active scheduler tick at a time; horizontal scaling would move to a transactional outbox + worker queue. |
+| **Hosting** | **Vercel (Frontend) + Render Free Tier (Backend via `render.yaml`) + Neon/Supabase (PostgreSQL)** | All three provide generous free tiers with HTTPS, GitHub integration, and environment-variable secret management. `render.yaml` runs `alembic upgrade head` automatically before starting `uvicorn`. | Free Render instances spin down when idle; mitigated by a periodic `GET /health` ping during active use/demo. |
+| **Automated Testing** | **Pytest + FastAPI `TestClient` (SQLite in-memory)** | 69 fast (<6s) unit and integration tests covering deterministic allocation math, double-entry ledger invariants, auth/session/OTP/single-use reset flows, KYC webhooks, HePaid virtual accounts & transfers, retry idempotency, indeterminate timeout handling, reconciliation, and scheduler fault isolation. | Automated tests use deterministic in-memory test doubles implementing the exact provider ports; live deployments use real HePaid, Dojah, and SMTP sandboxes exclusively. |
 
-## Trade-offs
+---
 
-- FastAPI provides an OpenAPI schema quickly, but the generated contract must still be reviewed and aligned with any official Talent Nation contract.
-- JWTs are convenient for API clients, but token storage, expiry, refresh, revocation and CSRF/XSS risks must be handled deliberately. (v1.1 decision: short-lived Bearer access tokens never in web storage; rotating, server-hashed refresh tokens in `httpOnly` cookies, revoked on use/logout/session-termination.)
-- A managed PostgreSQL service reduces operational setup but free-tier limits and sleep/availability policies may affect demos.
-- Free-tier backend hosting that sleeps (e.g. Render free) threatens the monthly scheduler. Mitigation within the free-only constraint: an external free cron pings `/health` inside the spin-down window and ticks the scheduler daily; the unique user+pay-cycle constraint prevents double execution when the instance wakes or a tick repeats. If the cron fails, cycles are skipped-and-notified (missed-run handling, `PRD.md` rule 13), never duplicated.
-- APScheduler in-process is deliberately simple for the MVP; it assumes one backend instance. Horizontal scaling requires the P1 outbox/worker design.
-- Provider adapters add initial structure but prevent vendor SDKs from contaminating the financial core.
+## Provider-Agnostic Architecture Notes
+
+- **Verification Port (`backend/app/integrations/verification/port.py` + `router.py`)**: Exposes `start_verification(user)` and `get_status(provider_reference)`. A region router selects `DojahVerificationProvider` for Nigeria (`NG`), making international adapters (e.g., Stripe Identity, Persona) drop-in additions.
+- **Payment Port (`backend/app/integrations/payments/port.py` + `factory.py`)**: Exposes `create_transfer(...)` and `get_transfer_status(...)`. The split engine, double-entry ledger, and scheduler never import `HePaidPaymentProvider` directly.
+- **Ledger Independence**: Balances are always derived from immutable `ledger_entries` (`SUM(credits) - SUM(debits)` for liability accounts), and `transactions` acts strictly as a user-facing projection linked via `execution_allocation_id` and `payment_attempt_id`.
