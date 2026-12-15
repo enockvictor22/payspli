@@ -1,107 +1,169 @@
-# PaySplit — Product & Engineering Documentation
+# PaySplit
 
-**Version:** 1.1  
-**Prepared:** December 2026;  
-**Product:** PaySplit — fintech salary-splitter
+**PaySplit** is a full-stack fintech web application that automatically routes a user's incoming salary into multiple destinations — internal savings wallets and external beneficiary payouts — according to user-defined priority rules, backed by an integer minor-unit double-entry ledger, real sandbox integrations, and auditable transaction records.
 
-This pack separates the PaySplit product and engineering specification into practical documents:
+## Live Links
 
-1. `PRD.md` — product requirements and acceptance criteria
-2. `UX-UI-Specification.md` — screens, wireframes, interaction flows and design system
-3. `System-Architecture.md` — architecture, components, integrations and delivery plan
-4. `API-Documentation.md` — proposed REST API contract
-5. `Database-Design.md` — relational data model and integrity rules
-6. `Tool-Choices.md` — selected stack and rationale
-7. `Security.md` — security, privacy and operational controls
+- **Live Web App:** _Add your deployed Vercel URL here before submission_
+- **Live API OpenAPI Docs:** _Add `<your-render-backend-url>/docs` here before submission_
+- **Demo Video (3–5 min):** _Add your Loom / YouTube / Drive link here before submission_
+- **Tool-Choice Writeup:** [`docs/Tool-Choices.md`](docs/Tool-Choices.md)
 
-## Important assessment constraints
+---
 
-- PaySplit is a sandbox project. **No real money must move.**
-- The assessment scope expects real provider sandbox integrations rather than mocked integrations. Test doubles are permitted in automated tests only, never presented as a working provider integration (`docs/System-Architecture.md` §5 provider gate).
-- KYC is required before disbursement. Users may configure rules before KYC approval.
-- This repo's client is the responsive web app (Full-Stack track); the native mobile app is the separate Mobile Engineer track sharing the same API (Scope §7).
-- Payments use the HePaid test integration; verify its current sandbox credentials, pay-in/transfer flows and webhook setup against the `docs/Tool-Choices.md` checklist. The Dojah KYC adapter is currently a scaffold that creates a pending reference and does not call Dojah, so KYC is not yet a working provider integration.
-- Talent Nation provides a canonical OpenAPI contract (and reference sandbox; hosting vs spec-only is still open, Scope §14) — it is the single source of truth for API compatibility (Scope §8). This pack's API document is the candidate-built backend's proposed contract and must be reconciled with the canonical contract before client integration is frozen (`docs/API-Documentation.md` precedence procedure).
-- Free tools only — no paid subscriptions required (Scope §9). The deployed backend therefore stays on a free tier kept awake for scheduler demonstration by a free external cron wake/tick ping (see `docs/System-Architecture.md` §9). Provider terms and availability must be checked at implementation time (Phase-0 gate, `docs/Tool-Choices.md`).
-- **Track assumption:** this repository targets the **Full-Stack** track (Scope §7/§10: web + backend end to end, 5–7 days). The native mobile app is the separate Mobile Engineer deliverable against the same API and is not in this repo. Per-role instruction sheets (Scope §14, still to follow) may adjust depth — they supersede this pack's scope tags where they conflict.
+## Product Example
 
-## Decisions from in v1.1
+Monthly salary received into a user's dedicated collection account: **₦600,000** (`60,000,000` kobo):
+- Tithe: `10%` (`1,000` bps) → **₦60,000**
+- Mother (Beneficiary): fixed → **₦100,000**
+- Brother (Beneficiary): fixed → **₦50,000**
+- Savings Wallet: fixed → **₦200,000**
+- Unallocated remainder kept in available balance → **₦190,000**
 
-- **Allocation algorithm** (`PRD.md` §7A): priority ASC (ties: `created_at`, `id`); percentages on gross income in integer basis points, rounded down; over-allocation rejected at preview/execution; remainder stays in the available balance.
-- **Auth** (`API-Documentation.md` §2): email/password (Argon2), 15-minute JWT Bearer access tokens, rotating refresh tokens hashed in `sessions` (`httpOnly` cookie on web). OTP is in assessment scope, sequenced after the password core.
-- **State machines** (`System-Architecture.md` §8): executions `draft → pending → partial|success|failed`; `transactions` is a projection, never a source of truth.
-- **Scheduler**: APScheduler in-process on one backend instance (unique user+pay-cycle constraint prevents duplicates), kept awake on free hosting by a free external cron wake/tick; it executes a cycle only when a matching income event exists, else skips and notifies, and backfills missed *current* cycles only. Outbox/worker queue is P1; PDF statements and data export are required for a complete submission (Scope §6) after core flows; native mobile is a separate track.
-- **Ledger timing**: split journals start `draft` and post only when their allocation settles (wallet allocations immediately; provider ones on confirmation, `void` on definitive failure). Balances derive from posted journals; drafts show as pending outgoing.
-- **Confirmed-plan guard**: manual runs send the preview's expected totals; a changed plan is rejected `PLAN_CHANGED` (409) rather than executing a different split than the one confirmed.
-- **Provider retry**: one deterministic provider idempotency key per allocation, reused across attempts; retries check provider status first and resubmit only on definitive failure.
-- **MVP scope** is the `PRD.md` §11 acceptance flow; everything tagged P1 is post-MVP.
+All monetary amounts are stored and calculated in **integer minor units** (kobo for NGN) — never floating point.
 
-## Repository structure
+---
+
+## Architecture & Engineering Approach
+
+### Core Financial Correctness
+- **Deterministic Split Engine (`backend/app/services/split_calculation.py`)**: Pure, database-free planner ordering rules by `(priority ASC, created_at ASC, rule_id ASC)`. Fixed rules and gross-income percentage rules (integer basis points, rounded down) compose cleanly; over-allocation and insufficient funds are rejected before any money moves; unallocated remainder stays in the user's available balance.
+- **Double-Entry Ledger (`backend/app/services/ledger_service.py`)**: Every movement creates a balanced journal (`SUM(debits) == SUM(credits)`). Account balances are derived from posted entries rather than mutated in place. Beneficiary payouts start as `draft` journals (visible as `pending_outgoing_minor`), transition to `posted` only on confirmed settlement, `void` on definitive failure, or `reversed` with compensating entries on provider reversal.
+- **Idempotency, Retries & Reconciliation (`execution_service.py`, `reconciliation_service.py`)**:
+  - `POST /api/v1/executions` requires a per-user `Idempotency-Key` with request-hash conflict checking (`409`) and a `PLAN_CHANGED` (`409`) confirmed-preview guard.
+  - Each beneficiary allocation uses a deterministic provider reference. `POST /api/v1/executions/{id}/retry` acquires a row lock (`FOR UPDATE`), checks provider status first, reuses settled/reversed/pending attempts without duplicate payouts, and supports optional `Idempotency-Key`.
+  - Indeterminate provider errors (timeouts, connection drops, `5xx`) stay `pending` rather than prematurely voiding drafts, and are resolved asynchronously by signed webhooks or the reconciliation job.
+- **Pay-Cycle Automation (`scheduler_service.py`)**: Unique `(user_id, pay_cycle_key)` constraint guarantees a cycle can never execute twice. A secret-guarded `POST /api/v1/internal/scheduler/tick` endpoint lets a free external cron wake the backend, execute due cycles, and run provider reconciliation.
+
+### Provider-Agnostic Integrations
+Third-party providers sit behind clean port interfaces so the split engine, double-entry ledger, and scheduler never import vendor SDKs:
+- **Payments (`PaymentProvider` → HePaid Test Adapter)**: Dedicated NGN virtual collection account provisioning (with explicit user consent; BVN/NIN is forwarded for provisioning and never persisted), bank directory lookup, NUBAN account-name resolution, idempotent outbound payouts, and HMAC-signed `HePaid-Signature` webhooks (`virtual_account.credited`, `transfer.succeeded`, `transfer.failed`, `transfer.reversed`).
+- **Identity Verification / KYC (`VerificationProvider` + Region Router → Dojah EasyOnboard)**: Hosted Nigeria BVN/NIN + selfie liveness widget with opaque `PS-*` references and HMAC-signed webhook settlement. Unverified users (`tier0_unverified`) can set up rules and wallets, while external disbursement is gated (`403 KYC_REQUIRED`) until KYC is approved (`tier1_verified`).
+- **Transactional Email (`backend/app/integrations/email/sender.py`)**: Supports **SMTP** (TLS port 587 / SSL port 465 — ready for ZeptoMail) and **Brevo HTTP API**, dispatching verification, OTP sign-in, password reset, KYC outcome, split completion/failure, and disbursement receipt emails.
+
+### Security & Cross-Cutting Controls
+- **Authentication**: Argon2 password hashing, 15-minute JWT Bearer access tokens kept in memory (never `localStorage`), rotating server-hashed refresh tokens in `httpOnly` / `Secure` / configurable `SameSite` cookies, single-use password-reset tokens bound to the user's password hash, email OTP sign-in, and active session management.
+- **PII & Secrets**: Payout account details are encrypted at rest (Fernet stretched from `PAYOUT_ENCRYPTION_KEY`) and returned masked (`••••4821`). Production startup fails fast if `JWT_SECRET_KEY` or `PAYOUT_ENCRYPTION_KEY` is weak or placeholder.
+- **Abuse Protection & Compliance**: SlowAPI rate limiting on auth, KYC, HePaid, and scheduler endpoints; structured audit log for sensitive actions; downloadable CSV and PDF receipts & statements; user data export (`GET /api/v1/users/me/export`); and health checks (`GET /health`).
+
+### Deliberate v1 Scope Trade-Offs
+- **Web Full-Stack Track**: Responsive React + Vite web client + FastAPI backend. Native mobile is a separate track sharing the same OpenAPI contract.
+- **Deferred beyond 1-week MVP**: Separate admin back-office portal and wallet-to-salary-account reverse transfers are intentionally out of the initial slice so core financial integrity, ledger correctness, real sandboxes, and security controls are rock solid.
+
+---
+
+## Repository Structure
 
 ```text
 paysplit/
-├── frontend/                  # React + Vite web client
-│   ├── public/
-│   ├── src/                   # assets, components, pages, layouts, hooks,
-│   │                          # services, context, utils, routes (+ styles)
-│   └── package.json
-├── backend/                   # Python + FastAPI service
-│   ├── app/                   # api, models, schemas, services, integrations,
-│   │                          # scheduler, webhooks, security, utils,
-│   │                          # config.py, database.py, main.py
-│   ├── migrations/            # Alembic migrations
-│   ├── tests/
+├── backend/                   # Python + FastAPI API, ledger, split engine, integrations
+│   ├── app/
+│   │   ├── api/v1/            # REST routes & signed webhooks
+│   │   ├── integrations/      # PaymentProvider (HePaid), VerificationProvider (Dojah), Email (SMTP/Brevo)
+│   │   ├── models/            # SQLAlchemy models
+│   │   ├── schemas/           # Pydantic v2 request/response schemas
+│   │   ├── security/          # Argon2, JWT, Fernet encryption, rate limits, signed tokens
+│   │   └── services/          # Split engine, double-entry ledger, execution, reconciliation, scheduler
+│   ├── migrations/            # Alembic migrations (0001..0005)
+│   ├── tests/                 # 69 automated pytest unit & integration tests
 │   └── requirements.txt
+├── frontend/                  # React 18 + Vite + Tailwind CSS web application
+│   ├── src/
+│   │   ├── components/        # Reusable UI primitives, status badges, donut chart, setup checklist
+│   │   ├── context/           # AuthContext (in-memory access token + refresh bootstrap)
+│   │   ├── pages/             # Landing/Auth/OTP, Dashboard, Wallets, Beneficiaries, Split Rules, Transactions, KYC, Settings
+│   │   └── services/          # API client with single-flight 401 refresh mutex
+│   └── vercel.json
 ├── database/
-│   ├── schema.sql             # PostgreSQL bootstrap schema (docs/Database-Design.md)
+│   ├── schema.sql             # PostgreSQL schema matching Alembic head (0005)
 │   └── seed.sql               # Non-sensitive sandbox seed data
-├── docs/                      # The specification pack listed above
-├── .env.example               # Copy to .env; never commit real secrets
-├── .gitignore
-├── README.md
-└── docker-compose.yml         # Local PostgreSQL (frontend/backend run natively)
+├── docs/                      # PRD, Architecture, API, Database, Security, Tool-Choices writeup
+├── render.yaml                # Render free-tier Blueprint for backend deployment
+├── docker-compose.yml         # Local PostgreSQL
+└── .env.example               # Environment variable template (placeholders only)
 ```
 
-## Local quick start
+---
+
+## Local Setup & Running
+
+### Prerequisites
+- Python 3.11+
+- Node.js 20+
+- PostgreSQL 15+ (or Docker Compose)
+
+### 1. Environment & Database
 
 ```bash
-cp .env.example .env           # adjust credentials; provider keys stay blank/sandbox-only
-docker compose up -d           # PostgreSQL; schema.sql + seed.sql initialise on first start
+cp .env.example .env
+docker compose up -d
 ```
 
-Environment files: the root `.env` is read by Docker Compose and by the backend (the backend settings loader checks both the working directory and the repo root, so `uvicorn` works from the repo root or from `backend/`). The frontend defaults to same-origin `/api` requests; Vite proxies them to FastAPI at `http://127.0.0.1:8000`. Copy `frontend/.env.example` to `frontend/.env.local` to set `API_PROXY_TARGET` if the backend runs elsewhere. Set `VITE_API_BASE_URL` only when a deployed frontend must call a separate public API origin.
-
-Database note: a Compose-initialized database already matches the Alembic baseline — run `alembic stamp head` against it before any `alembic upgrade` (see `docs/Database-Design.md` §6 baseline procedure).
-
-Backend and frontend have no Dockerfiles yet, so run them natively:
+### 2. Backend (FastAPI)
 
 ```bash
-# Backend (from backend/): installs deps and serves GET /health on :8000
+cd backend
+python -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
-alembic upgrade head   # fresh database (or: alembic stamp head on a schema.sql-initialized DB)
-uvicorn app.main:app --reload --port 8000
-pytest            # allocation-engine + health + model tests
 
-# Frontend (from frontend/): Vite dev server on :5173
-npm install
+# On a fresh PostgreSQL database:
+alembic upgrade head
+# (If initialized directly from database/schema.sql via docker-compose, run `alembic stamp head` instead.)
+
+uvicorn app.main:app --reload --port 8000
+```
+
+OpenAPI interactive docs are served at `http://localhost:8000/docs` and health check at `http://localhost:8000/health`.
+
+### 3. Frontend (React + Vite)
+
+```bash
+cd frontend
+npm ci
 npm run dev
 ```
 
-## Submission checklist (Assessment Scope §12)
+Vite runs at `http://localhost:5173` and proxies `/api` requests to `http://127.0.0.1:8000`.
 
-- [ ] Code repository with this README: setup, architecture overview, how to run
-- [ ] Working deployment (live URL) on a free host — frontend + backend kept awake per the scheduler verdict above
-- [ ] 3–5 minute demo video walking through the solution
-- [ ] Tool-choice writeup — `docs/Tool-Choices.md` (tools/sandboxes/platforms and why; finalize with the *actual* accounts/versions used)
-- [ ] Canonical-contract reconciliation completed once the Talent Nation OpenAPI spec is in hand (`docs/API-Documentation.md`)
+### 4. Running Tests & Production Build
 
-## Product example
+```bash
+# Backend test suite (69 tests — split engine, double-entry ledger, auth, KYC, webhooks, retries, reconciliation, scheduler)
+cd backend && pytest -q
 
-Monthly income: ₦600,000  
-- Tithe: 10% = ₦60,000
-- Mother: ₦100,000
-- Brother: ₦50,000
-- Savings: ₦200,000
-- Remaining: ₦190,000
+# Frontend production build
+cd frontend && npm run build
+```
 
-All monetary values are represented internally as integer minor units (kobo for NGN), never floating-point values.
+---
+
+## Free-Tier Deployment Guide
+
+1. **PostgreSQL (Neon or Supabase free tier)**: Copy the connection string into `DATABASE_URL` (`postgres://` and `postgresql://` are automatically normalized to `postgresql+psycopg://`).
+2. **Backend (Render free Web Service via `render.yaml`)**:
+   - Root directory: `backend`
+   - Build command: `pip install -r requirements.txt`
+   - Start command: `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+   - Set `ENVIRONMENT=production`, `DATABASE_URL`, `CORS_ORIGINS`, `FRONTEND_BASE_URL`, `COOKIE_SAMESITE=none`, HePaid test keys, Dojah sandbox widget/webhook keys, and SMTP (ZeptoMail) or Brevo credentials.
+3. **Frontend (Vercel free tier)**:
+   - Root directory: `frontend`
+   - Set `VITE_API_BASE_URL` to your Render backend URL (no trailing slash).
+4. **External Cron (cron-job.org free tier)**:
+   - Ping `GET <backend>/health` every 14 minutes to keep the free instance responsive during evaluation.
+   - Trigger `POST <backend>/api/v1/internal/scheduler/tick` daily with header `X-Scheduler-Secret: <SCHEDULER_TICK_SECRET>`.
+5. **Provider Webhooks**:
+   - HePaid dashboard → `<backend>/api/v1/webhooks/payments/hepaid`
+   - Dojah dashboard → `<backend>/api/v1/webhooks/kyc/dojah`
+
+---
+
+## Specification Pack (`docs/`)
+
+1. [`docs/Tool-Choices.md`](docs/Tool-Choices.md) — Required tool-choice writeup & trade-off rationale
+2. [`docs/PRD.md`](docs/PRD.md) — Product requirements & acceptance criteria
+3. [`docs/System-Architecture.md`](docs/System-Architecture.md) — System architecture, state machines & provider ports
+4. [`docs/API-Documentation.md`](docs/API-Documentation.md) — REST API contract & error envelopes
+5. [`docs/Database-Design.md`](docs/Database-Design.md) — Relational schema & ledger integrity constraints
+6. [`docs/Security.md`](docs/Security.md) — Security, privacy & operational controls
+7. [`docs/UX-UI-Specification.md`](docs/UX-UI-Specification.md) — Screens, flows & design tokens

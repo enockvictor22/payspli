@@ -631,3 +631,74 @@ def test_notifications_only_email_verified_users(env, monkeypatch):
 
     assert [m[0] for m in sent] == ["verified@example.com"]
 
+
+def test_database_url_normalization():
+    from app.config import Settings
+
+    assert (
+        Settings(database_url="postgres://u:p@host:5432/db").normalized_database_url
+        == "postgresql+psycopg://u:p@host:5432/db"
+    )
+    assert (
+        Settings(database_url="postgresql://u:p@host:5432/db").normalized_database_url
+        == "postgresql+psycopg://u:p@host:5432/db"
+    )
+    assert (
+        Settings(database_url="postgresql+psycopg://u:p@host:5432/db").normalized_database_url
+        == "postgresql+psycopg://u:p@host:5432/db"
+    )
+
+
+def test_email_sender_smtp_tls_and_ssl(monkeypatch):
+    from app.integrations.email import sender
+
+    calls = []
+
+    class DummySMTP:
+        def __init__(self, host, port, timeout=None):
+            self.host = host
+            self.port = port
+            calls.append(("init", host, port))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def ehlo(self):
+            calls.append(("ehlo",))
+
+        def starttls(self):
+            calls.append(("starttls",))
+
+        def login(self, user, pwd):
+            calls.append(("login", user, pwd))
+
+        def send_message(self, msg):
+            calls.append(("send", msg["From"], msg["To"], msg["Subject"]))
+
+    monkeypatch.setattr(sender.smtplib, "SMTP", DummySMTP)
+    monkeypatch.setattr(sender.smtplib, "SMTP_SSL", DummySMTP)
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "smtp_host", "smtp.zeptomail.com")
+    monkeypatch.setattr(settings, "smtp_port", 587)
+    monkeypatch.setattr(settings, "smtp_username", "emailapikey")
+    monkeypatch.setattr(settings, "smtp_password", "secret")
+    monkeypatch.setattr(settings, "smtp_use_ssl", False)
+    monkeypatch.setattr(settings, "email_from", "noreply@talentnation.ai")
+
+    assert sender.send_email("ada@example.com", "Verify", "Hello") is True
+    assert ("starttls",) in calls
+    assert ("login", "emailapikey", "secret") in calls
+    assert ("send", "noreply@talentnation.ai", "ada@example.com", "Verify") in calls
+
+    calls.clear()
+    monkeypatch.setattr(settings, "smtp_port", 465)
+    assert sender.send_email("ada@example.com", "Receipt", "Paid") is True
+    assert ("starttls",) not in calls
+    assert ("init", "smtp.zeptomail.com", 465) in calls
+    assert ("send", "noreply@talentnation.ai", "ada@example.com", "Receipt") in calls
+
+

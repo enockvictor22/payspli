@@ -51,11 +51,28 @@ class Settings(BaseSettings):
     dojah_webhook_secret: str = ""
     dojah_secret_key: str = ""  # Legacy/API secret; never expose to the frontend.
     payout_encryption_key: str = "change-me-generate-a-fernet-key"
+    # Transactional email: SMTP (e.g. ZeptoMail) takes precedence when smtp_host is set;
+    # otherwise falls back to Brevo HTTP API when brevo_api_key is set.
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_use_ssl: bool = False
     brevo_api_key: str = ""
-    # Must be a sender verified in the Brevo dashboard (no custom domain needed).
+    # Sender address verified with your SMTP domain (e.g. @talentnation.ai) or Brevo.
     email_from: str = ""
     frontend_base_url: str = "http://localhost:5173"
     sentry_dsn: str = ""
+
+    @property
+    def normalized_database_url(self) -> str:
+        """Ensure PostgreSQL URLs from Neon/Supabase/Render use the psycopg v3 driver."""
+        url = self.database_url.strip()
+        if url.startswith("postgres://"):
+            return "postgresql+psycopg://" + url[len("postgres://") :]
+        if url.startswith("postgresql://"):
+            return "postgresql+psycopg://" + url[len("postgresql://") :]
+        return url
 
     @property
     def cors_origin_list(self) -> list[str]:
