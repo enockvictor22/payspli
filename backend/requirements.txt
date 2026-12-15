@@ -1,0 +1,23 @@
+# PaySplit backend dependencies — curated direct dependencies only.
+# Lower bounds are the oldest versions the code is developed against;
+# regenerate pins deliberately (pip freeze) at release time, do not commit
+# a raw environment dump. See docs/Tool-Choices.md for rationale.
+fastapi>=0.115
+uvicorn[standard]>=0.30
+SQLAlchemy>=2.0
+psycopg[binary]>=3.2
+pydantic>=2.7
+pydantic-settings>=2.3
+python-dotenv>=1.0
+email-validator>=2.0
+python-multipart>=0.0.9
+argon2-cffi>=23.1
+PyJWT>=2.8
+alembic>=1.13
+APScheduler>=3.10
+slowapi>=0.1.9
+cryptography>=42.0
+httpx>=0.27
+sentry-sdk>=2.0
+# Tests (also used in CI, not shipped in the runtime image)
+pytest>=8.0
