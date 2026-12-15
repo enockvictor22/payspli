@@ -1,0 +1,31 @@
+# PaySplit local infrastructure.
+# Only PostgreSQL is defined here: the proposed structure has no Dockerfiles
+# for the frontend/backend yet, so those run natively (see README.md).
+#
+# Usage:
+#   cp .env.example .env   # then adjust credentials
+#   docker compose up -d   # database/schema.sql and seed.sql run on first init
+name: paysplit
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-paysplit}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-local-only}
+      POSTGRES_DB: ${POSTGRES_DB:-paysplit}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - paysplit_db_data:/var/lib/postgresql/data
+      # Initialised once, in order, on first startup of an empty data volume.
+      - ./database/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - ./database/seed.sql:/docker-entrypoint-initdb.d/02_seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  paysplit_db_data:
