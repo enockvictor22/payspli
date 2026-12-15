@@ -25,7 +25,7 @@ This pack separates the PaySplit product and engineering specification into prac
 - Free tools only — no paid subscriptions required (Scope §9). The deployed backend therefore stays on a free tier kept awake for scheduler demonstration by a free external cron wake/tick ping (see `docs/System-Architecture.md` §9). Provider terms and availability must be checked at implementation time (Phase-0 gate, `docs/Tool-Choices.md`).
 - **Track assumption:** this repository targets the **Full-Stack** track (Scope §7/§10: web + backend end to end, 5–7 days). The native mobile app is the separate Mobile Engineer deliverable against the same API and is not in this repo. Per-role instruction sheets (Scope §14, still to follow) may adjust depth — they supersede this pack's scope tags where they conflict.
 
-## Decisions frozen in v1.1
+## Decisions from in v1.1
 
 - **Allocation algorithm** (`PRD.md` §7A): priority ASC (ties: `created_at`, `id`); percentages on gross income in integer basis points, rounded down; over-allocation rejected at preview/execution; remainder stays in the available balance.
 - **Auth** (`API-Documentation.md` §2): email/password (Argon2), 15-minute JWT Bearer access tokens, rotating refresh tokens hashed in `sessions` (`httpOnly` cookie on web). OTP is in assessment scope, sequenced after the password core.
